@@ -14,7 +14,7 @@ ctest --preset dev
 
 `dev` 是配置、构建和测试预设的统一名称。构建目录为 `build/dev/`，无需删除已有构建目录。
 
-成功时 CTest 输出 `100% tests passed, 0 tests failed out of 2`。这里的 2 表示两个测试可执行文件，各自包含多个测试函数与检查点，并非只有两个断言。
+成功时 CTest 输出 `100% tests passed, 0 tests failed out of 3`。这里的 3 表示三个测试可执行文件，各自包含多个测试函数与检查点，并非只有三个断言。
 
 ## 当前验证内容
 
@@ -37,7 +37,9 @@ ctest --preset dev
 - 固定哈希测试向量，防止稳定编码被意外修改。
 - 规划不改变 LRU；规划之后的淘汰仍可使恢复 key 未命中。
 
-目前不包含 CUDA、真实推理或性能测试。
+阶段 3 增加 `tests/host_store_contract_test.cpp`，验证累计统计和重置、主动删除不计淘汰、零容量与空 payload、覆盖写入拒绝后的 LRU、返回数据独立所有权、前缀查询的统计口径，以及内存分配失败时保留原缓存状态。故障注入只存在于该独立测试程序中，不为生产库增加 allocator 开关。
+
+开发预设不包含性能测量；Release 预设另外运行基准小工作负载和非法参数检查。当前不包含 CUDA 或真实推理测试。
 
 ## 查看详细结果与运行示例
 
@@ -45,6 +47,7 @@ ctest --preset dev
 ctest --preset dev --verbose
 ./build/dev/kvdepot_tests
 ./build/dev/kvdepot_prefix_tests
+./build/dev/kvdepot_contract_tests
 ./build/dev/kvdepot_demo
 ./build/dev/kvdepot_prefix_demo
 ```
@@ -79,13 +82,37 @@ cmake --build --preset dev --parallel
 ctest --preset dev
 ```
 
-## 格式检查
+## 内存与未定义行为检查
 
-安装 `clang-format` 后，在仓库根目录运行：
+GCC 或 Clang 环境使用独立的 `sanitize` 构建目录：
 
 ```bash
-find include src tests examples -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
-  | xargs -0 clang-format --dry-run --Werror
+cmake --preset sanitize
+cmake --build --preset sanitize --parallel
+ctest --preset sanitize
 ```
 
-该命令只检查格式，不修改文件。GitHub Actions 也会执行 CPU 构建、测试和格式检查。
+该预设开启 AddressSanitizer、UndefinedBehaviorSanitizer 和 frame pointer，CTest 环境开启泄漏检查并遇到错误即失败。不要将 sanitizer 耗时作为性能基线。如果运行环境使用 ptrace，LeakSanitizer 可能报告环境不受支持；应在没有该限制的本机终端运行，不能将这类工具失败当成检查通过。
+
+## Release 和基准检查
+
+```bash
+cmake --preset release
+cmake --build --preset release --parallel
+ctest --preset release
+```
+
+预期 5 项通过：三套行为测试，以及基准小负载和非法参数测试。基准 smoke test 检查数据校验与流程，不限制运行时间；非法参数测试要求程序返回非零退出码。
+
+完整测量命令与结果解释见[性能基线](benchmarks.md)。
+
+## 格式检查
+
+安装 `clang-format-18` 后，在仓库根目录运行：
+
+```bash
+find include src tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
+  | xargs -0 clang-format-18 --dry-run --Werror
+```
+
+该命令只检查格式，不修改文件。GitHub Actions 执行 dev、sanitize、release 三套 CPU 构建/测试，以及同版本工具的格式检查。

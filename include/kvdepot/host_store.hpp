@@ -1,10 +1,9 @@
 #pragma once
 
 #include <cstddef>
-#include <list>
+#include <cstdint>
+#include <memory>
 #include <optional>
-#include <unordered_map>
-#include <vector>
 
 #include "kvdepot/types.hpp"
 
@@ -14,48 +13,67 @@ enum class PutStatus {
     inserted,
     replaced,
     rejected_invalid_key,
+    rejected_empty_payload,
     rejected_too_large,
 };
 
+// Cumulative counters for completed operations, saturating at UINT64_MAX.
+// contains/get count as lookups; thrown operations do not change counters.
+struct StoreStats {
+    std::uint64_t lookups = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    std::uint64_t inserts = 0;
+    std::uint64_t replacements = 0;
+    std::uint64_t rejections = 0;
+    std::uint64_t bytes_written = 0;
+    std::uint64_t bytes_read = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t bytes_evicted = 0;
+
+    friend bool operator==(const StoreStats&, const StoreStats&) = default;
+};
+
+// Single-threaded: externally synchronize all access, including const queries.
+// Capacity accounts for payload bytes only, not key/container memory.
 class HostStore {
    public:
+    // Zero capacity disables storage. Construction may throw std::bad_alloc.
+    // A custom hash must be deterministic and consistent with key equality.
     explicit HostStore(std::size_t capacity_bytes, BlockKeyHash hash = {});
+    ~HostStore();
 
-    // The index contains iterators into this store's list and cannot be copied.
     HostStore(const HostStore&) = delete;
     HostStore& operator=(const HostStore&) = delete;
+    HostStore(HostStore&&) = delete;
+    HostStore& operator=(HostStore&&) = delete;
 
-    // Takes ownership of payload: lvalues are copied, rvalues can be moved.
+    // Takes key/payload by value: lvalues copy, rvalues transfer ownership.
+    // Rejects invalid keys, then empty payloads, then oversized payloads.
+    // Rejection preserves entries/LRU; allocation failure preserves all store state.
+    // Caller arguments passed with std::move may be consumed even on rejection.
     [[nodiscard]] PutStatus put(BlockKey key, ByteBuffer payload);
 
-    // Returns a copy and marks the matching block as most recently used.
+    // Returns an independent copy, refreshing LRU only after a successful copy.
+    // A miss returns nullopt. Allocation failure preserves all store state.
     [[nodiscard]] std::optional<ByteBuffer> get(const BlockKey& key);
 
-    // Membership checks do not refresh LRU order.
+    // Records a lookup but does not refresh LRU order or allocate payloads.
     [[nodiscard]] bool contains(const BlockKey& key) const noexcept;
+    // Explicit deletion does not count as eviction.
     [[nodiscard]] bool erase(const BlockKey& key) noexcept;
+    // Clears entries; cumulative counters remain until reset_stats().
     void clear() noexcept;
 
-    [[nodiscard]] std::size_t capacity_bytes() const noexcept { return capacity_bytes_; }
-    [[nodiscard]] std::size_t bytes_used() const noexcept { return bytes_used_; }
-    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] std::size_t capacity_bytes() const noexcept;
+    [[nodiscard]] std::size_t bytes_used() const noexcept;
+    [[nodiscard]] std::size_t size() const noexcept;
+    [[nodiscard]] StoreStats stats() const noexcept;
+    void reset_stats() noexcept;
 
    private:
-    struct Entry {
-        BlockKey key;
-        ByteBuffer payload;
-    };
-
-    using EntryList = std::list<Entry>;
-    using EntryIterator = EntryList::iterator;
-
-    void evict_until_fits(std::size_t incoming_bytes) noexcept;
-    void touch(EntryIterator entry) noexcept;
-
-    std::size_t capacity_bytes_;
-    std::size_t bytes_used_ = 0;
-    EntryList entries_;
-    std::unordered_map<BlockKey, EntryIterator, BlockKeyHash> index_;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace kvdepot

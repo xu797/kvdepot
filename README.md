@@ -6,7 +6,7 @@ Inspired by LMCache, the project aims to organize KV data into reusable blocks, 
 
 ## Development status
 
-Stage 2: the CPU host store supports owned payloads, exact block key lookup, a payload capacity limit, and LRU eviction. Prefix planning finds the longest contiguous sequence of complete blocks available for every layer. Keys include preceding tokens, and a stable hash plus exact equality prevents incorrect reuse even when hashes collide. CUDA transfers and inference framework adapters are not implemented yet.
+Stage 3: the CPU host store provides explicit ownership/error contracts, cumulative statistics, and allocation-failure safety behind a private implementation. Prefix planning finds the longest contiguous sequence of complete blocks available for every layer, using full preceding context and collision-safe key equality. Release microbenchmarks and sanitizer presets are available. CUDA transfers and inference framework adapters are not implemented yet.
 
 ## Build and test
 
@@ -18,7 +18,26 @@ cmake --build --preset dev --parallel
 ctest --preset dev
 ```
 
-CTest runs two executables: `kvdepot_tests` covers the host store, and `kvdepot_prefix_tests` covers block boundaries, prefix reuse, missing layers, context isolation, forced hash collisions, and stable hashing. For detailed output, run `ctest --preset dev --verbose`.
+CTest runs three executables: `kvdepot_tests` covers storage, `kvdepot_prefix_tests` covers prefix planning, and `kvdepot_contract_tests` covers statistics, ownership, rejection, and allocation failures. For detailed output, run `ctest --preset dev --verbose`.
+
+Run memory and undefined-behavior checks with GCC or Clang:
+
+```bash
+cmake --preset sanitize
+cmake --build --preset sanitize --parallel
+ctest --preset sanitize
+```
+
+Build and run the CPU benchmark in Release mode:
+
+```bash
+cmake --preset release
+cmake --build --preset release --parallel
+ctest --preset release
+./build/release/kvdepot_host_bench --blocks 128 --payload-bytes 16384 --iterations 10000 --rounds 3 --seed 42
+```
+
+The benchmark reports configuration, hardware/compiler details, and separate insert, hit, miss, and copy-read measurements. The Release test suite also includes benchmark smoke and invalid-input checks; CI does not enforce timing thresholds.
 
 Run the host store example:
 
@@ -36,13 +55,13 @@ Run the prefix planning example:
 
 It demonstrates full hits, partial tails, shared prefixes, and changed context using synthetic payloads. Planning checks membership without changing LRU order; callers must still handle a miss when restoring data after eviction.
 
-Formatting checks require `clang-format`:
+Formatting checks use `clang-format-18`:
 
 ```bash
-find include src tests examples -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
-  | xargs -0 clang-format --dry-run --Werror
+find include src tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
+  | xargs -0 clang-format-18 --dry-run --Werror
 ```
 
 ## Documentation
 
-See the [roadmap](docs/roadmap.md), [prefix design](docs/prefix.md), and [testing guide](docs/testing.md). Documents under `docs/` are written in Chinese; all other repository content uses English.
+See the [roadmap](docs/roadmap.md), [API contracts](docs/api.md), [prefix design](docs/prefix.md), [testing guide](docs/testing.md), and [CPU benchmarks](docs/benchmarks.md). Documents under `docs/` are written in Chinese; all other repository content uses English.

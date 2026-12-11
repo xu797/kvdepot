@@ -7,20 +7,24 @@ on:
 jobs:
   cpu-build-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [dev, sanitize, release]
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake --preset dev
+        run: cmake --preset ${{ matrix.preset }}
       - name: Build
-        run: cmake --build --preset dev --parallel
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
       - name: Test
-        run: ctest --preset dev
+        run: ctest --preset ${{ matrix.preset }}
 
   format:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install clang-format
-        run: sudo apt-get update && sudo apt-get install --yes clang-format
+        run: sudo apt-get update && sudo apt-get install --yes clang-format-18
       - name: Check formatting
-        run: find include src tests examples -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
+        run: find include src tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 | xargs -0 clang-format-18 --dry-run --Werror

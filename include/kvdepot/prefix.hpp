@@ -25,6 +25,7 @@ struct PrefixPlan {
 
 // Stop at the first block missing any layer. A partial tail is always uncached.
 // Planning does not copy payloads, refresh LRU, or reserve entries against eviction.
+// It records contains() queries in store statistics, even if planning later throws.
 // Invalid configuration returns nullopt. Memory allocation failures may throw.
 [[nodiscard]] std::optional<PrefixPlan> plan_prefix(const HostStore& store,
                                                     const CacheConfig& config,
