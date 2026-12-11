@@ -2,9 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 project(kvdepot VERSION 0.1.0 LANGUAGES CXX)
 
-option(KVDEPOT_BUILD_EXAMPLES "构建示例程序" ON)
+option(KVDEPOT_BUILD_EXAMPLES "Build example programs" ON)
 
-add_library(kvdepot src/version.cpp)
+add_library(kvdepot src/host_store.cpp src/types.cpp src/version.cpp)
 add_library(kvdepot::kvdepot ALIAS kvdepot)
 
 target_compile_features(kvdepot PUBLIC cxx_std_20)

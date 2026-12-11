@@ -9,18 +9,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 配置
-        run: cmake --preset 开发
-      - name: 构建
-        run: cmake --build --preset 开发 --parallel
-      - name: 测试
-        run: ctest --preset 开发
+      - name: Configure
+        run: cmake --preset dev
+      - name: Build
+        run: cmake --build --preset dev --parallel
+      - name: Test
+        run: ctest --preset dev
 
   format:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 安装 clang-format
+      - name: Install clang-format
         run: sudo apt-get update && sudo apt-get install --yes clang-format
-      - name: 检查格式
+      - name: Check formatting
         run: find include src tests examples -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 | xargs -0 clang-format --dry-run --Werror

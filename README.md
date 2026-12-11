@@ -1,36 +1,40 @@
 # kvdepot
 
-`kvdepot` 是一个用于学习和实践 LLM KV cache 存取与复用的 C++ 项目。项目从易于理解和测试的单机实现开始，再逐步加入 CUDA 数据传输和推理框架适配。
+`kvdepot` is an educational C++ project for storing and reusing LLM KV cache data. It starts with a small, testable implementation on a single machine, with CUDA transfers and inference framework adapters planned for later stages.
 
-本项目借鉴 LMCache 的核心思路，但不是 LMCache 的完整替代品。首个目标是把 KV 数据组织成可复用的数据块，按模型上下文和 token 前缀识别缓存，并在 host 与 GPU 内存之间搬运数据。
+Inspired by LMCache, the project aims to organize KV data into reusable blocks, identify cached blocks by model context and token prefix, and transfer data between host and GPU memory. It is not a drop-in LMCache replacement.
 
-## 开发状态
+## Development status
 
-阶段 0：项目骨架。核心库、示例、测试、构建配置和 CI 已建立；缓存逻辑尚未实现。
+Stage 1: the CPU host store supports owned payloads, exact block key lookup, a payload capacity limit, and LRU eviction. Prefix matching, CUDA transfers, and inference framework adapters are not implemented yet.
 
-## 构建和测试
+## Build and test
 
-要求 CMake 3.25 或更新版本，以及支持 C++20 的编译器。CPU 构建不依赖 CUDA 或第三方测试框架。
+On Linux, use CMake 3.25 or newer, Make, and a compiler with C++20 support. The CPU build requires neither CUDA nor a third-party test framework. Run these commands from the repository root:
 
 ```bash
-cmake --preset 开发
-cmake --build --preset 开发
-ctest --preset 开发
+cmake --preset dev
+cmake --build --preset dev --parallel
+ctest --preset dev
 ```
 
-运行最小示例：
+CTest runs one executable containing checks for configuration and key validation, owned payload copies, cache hits and misses, incompatible layouts, replacement accounting, LRU eviction, invalid keys, oversized payloads, erase, and clear. For detailed output, run `ctest --preset dev --verbose` or `./build/dev/kvdepot_tests` directly.
+
+Run the host store example:
 
 ```bash
 ./build/dev/kvdepot_demo
 ```
 
-格式检查需要安装 `clang-format`：
+The example stores a small block in memory, retrieves it, and prints its size.
+
+Formatting checks require `clang-format`:
 
 ```bash
-find include src tests examples -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \\
+find include src tests examples -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
   | xargs -0 clang-format --dry-run --Werror
 ```
 
-## 计划
+## Documentation
 
-查看[开发路线图](docs/roadmap.md)，了解阶段划分、验收条件和工程约定。
+See the [roadmap](docs/roadmap.md) and [testing guide](docs/testing.md) for milestones and local testing instructions. Documents under `docs/` are written in Chinese; all other repository content uses English.

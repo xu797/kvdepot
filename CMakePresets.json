@@ -7,8 +7,8 @@
   },
   "configurePresets": [
     {
-      "name": "开发",
-      "displayName": "开发构建（Debug）",
+      "name": "dev",
+      "displayName": "Development build (Debug)",
       "generator": "Unix Makefiles",
       "binaryDir": "${sourceDir}/build/dev",
       "cacheVariables": {
@@ -20,14 +20,14 @@
   ],
   "buildPresets": [
     {
-      "name": "开发",
-      "configurePreset": "开发"
+      "name": "dev",
+      "configurePreset": "dev"
     }
   ],
   "testPresets": [
     {
-      "name": "开发",
-      "configurePreset": "开发",
+      "name": "dev",
+      "configurePreset": "dev",
       "output": {
         "outputOnFailure": true
       }
