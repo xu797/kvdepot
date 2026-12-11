@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(kvdepot VERSION 0.1.0 LANGUAGES CXX)
+
+option(KVDEPOT_BUILD_EXAMPLES "构建示例程序" ON)
+
+add_library(kvdepot src/version.cpp)
+add_library(kvdepot::kvdepot ALIAS kvdepot)
+
+target_compile_features(kvdepot PUBLIC cxx_std_20)
+target_include_directories(
+    kvdepot
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+if(MSVC)
+    target_compile_options(kvdepot PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(kvdepot PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+endif()
+
+if(KVDEPOT_BUILD_EXAMPLES)
+    add_executable(kvdepot_demo examples/hello.cpp)
+    target_link_libraries(kvdepot_demo PRIVATE kvdepot::kvdepot)
+endif()
+
+include(CTest)
+
+if(BUILD_TESTING)
+    add_executable(kvdepot_tests tests/test_main.cpp)
+    target_link_libraries(kvdepot_tests PRIVATE kvdepot::kvdepot)
+    add_test(NAME kvdepot_tests COMMAND kvdepot_tests)
+endif()

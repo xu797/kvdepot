@@ -1,0 +1,36 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "开发",
+      "displayName": "开发构建（Debug）",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_TESTING": "ON",
+        "KVDEPOT_BUILD_EXAMPLES": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "开发",
+      "configurePreset": "开发"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "开发",
+      "configurePreset": "开发",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
