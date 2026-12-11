@@ -7,8 +7,8 @@
 
 int main() {
     kvdepot::HostStore store(1024);
-    const kvdepot::BlockKey key{"demo-model", kvdepot::DataType::float16, 8, 128, 16,
-                                0, 0, {101, 202, 303}};
+    const kvdepot::BlockKey key{
+        "demo-model", kvdepot::DataType::float16, 8, 128, 16, 0, 0, {101, 202, 303}, {}};
     kvdepot::ByteBuffer payload{std::byte{1}, std::byte{2}, std::byte{3}};
 
     const auto status = store.put(key, std::move(payload));

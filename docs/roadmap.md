@@ -33,13 +33,15 @@
 
 **完成标准：**单元测试覆盖命中、未命中、覆盖写入、容量、淘汰和元数据不兼容；小示例能存入并读回已知字节，不依赖 CUDA。
 
-**实现说明：**`CacheConfig` 描述模型、KV 形状、数据类型、block token 数和容量。`BlockKey` 包含模型 ID、数据类型、KV head 数、head dimension、block token 数、layer index、token 起点和完整 token ID 序列，因此不同模型或布局不会互相命中。`HostStore` 按 payload 实际字节数限制容量，读取返回副本并刷新 LRU 次序。容量按 `HostStore` 构造参数单独传入，配置结构暂不与 store 生命周期耦合。该版本按单线程使用；block payload 的内部张量布局仍由调用方约定。
+**实现说明：**`CacheConfig` 描述模型、KV 形状、数据类型、block token 数和容量。`BlockKey` 包含模型 ID、数据类型、KV head 数、head dimension、block token 数、layer index、token 起点和当前 block 的 token 序列；阶段 2 增加了起点之前的完整 token 前缀。`HostStore` 按 payload 实际字节数限制容量，读取返回副本并刷新 LRU 次序。容量按 `HostStore` 构造参数单独传入，配置结构暂不与 store 生命周期耦合。该版本按单线程使用；block payload 的内部张量布局仍由调用方约定。
 
-### 阶段 2：前缀匹配与请求规划
+### 阶段 2：前缀匹配与请求规划（已完成）
 
 实现确定的数据块边界和前缀查找。给定 token 序列，返回最长的完整缓存前缀以及未缓存后缀长度。将 token 到数据块的映射与底层存储分开。加入稳定哈希并在命中时校验完整 key；哈希只用于索引，不能代替 token 相等性判断。
 
 **完成标准：**测试覆盖共享前缀、最后一个不完整数据块、空输入、哈希碰撞（可注入测试哈希）以及不同数据块位置上的未命中。
+
+**实现说明：**`make_block_keys` 按固定边界为每个完整 block 的每一层生成 key；`plan_prefix` 从起点逐块检查，遇到任何一层缺失就停止，返回命中 token 数、待计算 token 数和恢复用 key。key 精确比较完整前文；FNV-1a 使用固定编码，并有固定测试向量和实际 store 索引的强制碰撞测试。规划不改变 LRU，也不预留缓存。设计取舍、复杂度和调用方式见[前缀设计说明](prefix.md)。
 
 ### 阶段 3：API、指标与性能基线
 

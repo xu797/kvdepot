@@ -18,8 +18,12 @@ enum class PutStatus {
 };
 
 class HostStore {
-public:
-    explicit HostStore(std::size_t capacity_bytes);
+   public:
+    explicit HostStore(std::size_t capacity_bytes, BlockKeyHash hash = {});
+
+    // The index contains iterators into this store's list and cannot be copied.
+    HostStore(const HostStore&) = delete;
+    HostStore& operator=(const HostStore&) = delete;
 
     // Takes ownership of payload: lvalues are copied, rvalues can be moved.
     [[nodiscard]] PutStatus put(BlockKey key, ByteBuffer payload);
@@ -27,6 +31,7 @@ public:
     // Returns a copy and marks the matching block as most recently used.
     [[nodiscard]] std::optional<ByteBuffer> get(const BlockKey& key);
 
+    // Membership checks do not refresh LRU order.
     [[nodiscard]] bool contains(const BlockKey& key) const noexcept;
     [[nodiscard]] bool erase(const BlockKey& key) noexcept;
     void clear() noexcept;
@@ -35,7 +40,7 @@ public:
     [[nodiscard]] std::size_t bytes_used() const noexcept { return bytes_used_; }
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
 
-private:
+   private:
     struct Entry {
         BlockKey key;
         ByteBuffer payload;

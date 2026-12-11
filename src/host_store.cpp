@@ -1,12 +1,12 @@
 #include "kvdepot/host_store.hpp"
 
-#include <algorithm>
 #include <iterator>
 #include <utility>
 
 namespace kvdepot {
 
-HostStore::HostStore(std::size_t capacity_bytes) : capacity_bytes_(capacity_bytes) {}
+HostStore::HostStore(std::size_t capacity_bytes, BlockKeyHash hash)
+    : capacity_bytes_(capacity_bytes), index_(0, hash) {}
 
 PutStatus HostStore::put(BlockKey key, ByteBuffer payload) {
     if (!key.is_valid()) {

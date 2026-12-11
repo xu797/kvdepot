@@ -6,7 +6,7 @@ Inspired by LMCache, the project aims to organize KV data into reusable blocks, 
 
 ## Development status
 
-Stage 1: the CPU host store supports owned payloads, exact block key lookup, a payload capacity limit, and LRU eviction. Prefix matching, CUDA transfers, and inference framework adapters are not implemented yet.
+Stage 2: the CPU host store supports owned payloads, exact block key lookup, a payload capacity limit, and LRU eviction. Prefix planning finds the longest contiguous sequence of complete blocks available for every layer. Keys include preceding tokens, and a stable hash plus exact equality prevents incorrect reuse even when hashes collide. CUDA transfers and inference framework adapters are not implemented yet.
 
 ## Build and test
 
@@ -18,7 +18,7 @@ cmake --build --preset dev --parallel
 ctest --preset dev
 ```
 
-CTest runs one executable containing checks for configuration and key validation, owned payload copies, cache hits and misses, incompatible layouts, replacement accounting, LRU eviction, invalid keys, oversized payloads, erase, and clear. For detailed output, run `ctest --preset dev --verbose` or `./build/dev/kvdepot_tests` directly.
+CTest runs two executables: `kvdepot_tests` covers the host store, and `kvdepot_prefix_tests` covers block boundaries, prefix reuse, missing layers, context isolation, forced hash collisions, and stable hashing. For detailed output, run `ctest --preset dev --verbose`.
 
 Run the host store example:
 
@@ -27,6 +27,14 @@ Run the host store example:
 ```
 
 The example stores a small block in memory, retrieves it, and prints its size.
+
+Run the prefix planning example:
+
+```bash
+./build/dev/kvdepot_prefix_demo
+```
+
+It demonstrates full hits, partial tails, shared prefixes, and changed context using synthetic payloads. Planning checks membership without changing LRU order; callers must still handle a miss when restoring data after eviction.
 
 Formatting checks require `clang-format`:
 
@@ -37,4 +45,4 @@ find include src tests examples -type f \( -name '*.cpp' -o -name '*.hpp' \) -pr
 
 ## Documentation
 
-See the [roadmap](docs/roadmap.md) and [testing guide](docs/testing.md) for milestones and local testing instructions. Documents under `docs/` are written in Chinese; all other repository content uses English.
+See the [roadmap](docs/roadmap.md), [prefix design](docs/prefix.md), and [testing guide](docs/testing.md). Documents under `docs/` are written in Chinese; all other repository content uses English.

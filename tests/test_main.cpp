@@ -17,15 +17,22 @@ int failures = 0;
 #define CHECK(condition)                                                                    \
     do {                                                                                    \
         if (!(condition)) {                                                                 \
-            std::cerr << __FILE__ << ':' << __LINE__ << ": check failed: " #condition "\n";   \
+            std::cerr << __FILE__ << ':' << __LINE__ << ": check failed: " #condition "\n"; \
             ++failures;                                                                     \
         }                                                                                   \
     } while (false)
 
 kvdepot::BlockKey key(std::string model, std::uint32_t layer, std::uint64_t start,
                       std::vector<std::int32_t> tokens) {
-    return {std::move(model), kvdepot::DataType::float16, 4, 64, 16, layer, start,
-            std::move(tokens)};
+    return {std::move(model),
+            kvdepot::DataType::float16,
+            4,
+            64,
+            16,
+            layer,
+            start,
+            std::move(tokens),
+            std::vector<std::int32_t>(static_cast<std::size_t>(start), 0)};
 }
 
 kvdepot::ByteBuffer bytes(std::initializer_list<unsigned int> values) {
@@ -97,7 +104,9 @@ void test_lru_eviction() {
     const auto third = key("model-a", 0, 2, {3});
     CHECK(store.put(first, bytes({1, 1, 1, 1})) == kvdepot::PutStatus::inserted);
     CHECK(store.put(second, bytes({2, 2, 2, 2})) == kvdepot::PutStatus::inserted);
-    CHECK(store.get(first).has_value());  // first becomes most recently used; second becomes least recently used.
+    CHECK(
+        store.get(first)
+            .has_value());  // first becomes most recently used; second becomes least recently used.
     CHECK(store.put(third, bytes({3, 3, 3, 3})) == kvdepot::PutStatus::inserted);
     CHECK(store.contains(first));
     CHECK(!store.contains(second));

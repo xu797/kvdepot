@@ -8,9 +8,9 @@
 namespace kvdepot {
 
 enum class DataType {
-    float32,
-    float16,
-    bfloat16,
+    float32 = 0,
+    float16 = 1,
+    bfloat16 = 2,
 };
 
 struct CacheConfig {
@@ -25,8 +25,8 @@ struct CacheConfig {
     [[nodiscard]] bool is_valid() const noexcept;
 };
 
-// A BlockKey identifies a token sequence at a given layer and token offset.
-// The caller defines the payload layout; stage 1 stores it as owned bytes.
+// KV depends on both the current block and every token before it.
+// The caller defines the payload layout and a model_id covering model revisions.
 struct BlockKey {
     std::string model_id;
     DataType dtype = DataType::float16;
@@ -36,14 +36,22 @@ struct BlockKey {
     std::uint32_t layer_index = 0;
     std::uint64_t token_start = 0;
     std::vector<std::int32_t> tokens;
+    std::vector<std::int32_t> prefix_tokens;
 
     [[nodiscard]] bool is_valid() const noexcept;
     friend bool operator==(const BlockKey& left, const BlockKey& right) noexcept;
 };
 
 struct BlockKeyHash {
+    using Function = std::uint64_t (*)(const BlockKey&) noexcept;
+
+    // An override supports testing collisions through the real store index.
+    Function override_hash = nullptr;
     [[nodiscard]] std::size_t operator()(const BlockKey& key) const noexcept;
 };
+
+// FNV-1a over a fixed, length-delimited little-endian encoding. Not cryptographic.
+[[nodiscard]] std::uint64_t stable_block_hash(const BlockKey& key) noexcept;
 
 using ByteBuffer = std::vector<std::byte>;
 
