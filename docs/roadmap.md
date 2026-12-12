@@ -61,11 +61,13 @@
 
 **实现说明：**新增可选 `kvdepot::cuda` 库，`CudaTransfer` 持有固定容量的单槽位 pinned pool、独立 nonblocking stream 和完成 event。显存由调用方管理，支持异步开始、显式完成/取消、跨 stream event 依赖和 host store 提交。已在 RTX 3090、CUDA Runtime 12.8 上通过实卡测试和 16 KiB 往返示例；Compute Sanitizer 报告 0 errors、0 bytes leaked。关闭 CUDA 且禁用 Toolkit 查找时，CPU 构建和测试仍通过。容量、同步、错误和析构规则见 [CUDA 设计说明](cuda.md)。
 
-### 阶段 5：端到端演示与性能测量
+### 阶段 5：端到端演示与性能测量（已完成）
 
 构建独立演示程序，模拟 prefill 产生 KV 数据块、设备端淘汰到 host、再恢复匹配前缀的流程。分别测量冷未命中、host 缓存命中和传输耗时。记录硬件、CUDA 版本、数据块大小、数据类型和缓冲区大小，基线可复现后再优化。
 
 **完成标准：**一个文档化命令可运行演示并输出正确性校验与耗时；无需下载大模型即可在 3090 上复现结果。
+
+**实现说明：**新增 `kvdepot_cache_demo` 和 `cuda-release` 预设，串联合成 KV 上传、保存到 host、真实释放旧显存、前缀规划、新显存分配和恢复。分别记录空缓存查询、host 查询及两方向传输 API 完成耗时，逐字节校验恢复内容和未命中区域。3090 上 8 项测试通过，Compute Sanitizer 报告 0 errors、0 bytes leaked；CPU-only 测试仍通过。使用方式与计时边界见[生命周期演示](lifecycle.md)，两组本机基线及原始输出见[测量结果](lifecycle-results.md)。当前不执行真实模型 prefill，也不据合成耗时声称推理加速比。
 
 ### 阶段 6：推理框架适配
 

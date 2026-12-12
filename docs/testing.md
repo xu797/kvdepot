@@ -128,7 +128,7 @@ ctest --preset cuda --verbose
 ./build/cuda/kvdepot_cuda_demo
 ```
 
-预期 4 项通过：三套 CPU 行为测试和 `kvdepot_cuda_tests`。CUDA 程序会打印 GPU、Runtime/Driver 版本以及四组检查结果。只运行 GPU 部分可用 `ctest --preset cuda -L cuda --verbose`。无 GPU 时测试会失败，不会静默 skip。
+阶段 5 起默认预期 8 项通过：三套 CPU 行为测试、`kvdepot_cuda_tests`、三个生命周期场景和一个非法参数检查。CUDA 后端测试打印 GPU、Runtime/Driver 版本以及四组检查结果。只运行 GPU 部分可用 `ctest --preset cuda -L cuda --verbose`。无 GPU 时测试会失败，不会静默 skip。
 
 本机多 Toolkit 环境可在配置命令末尾加 `-DCUDAToolkit_ROOT=/usr/local/cuda-12.8`。示例应输出 `restored_bytes=16384`、`pinned_capacity=16384`、`host_bytes=16384` 和 `validation=passed`。
 
@@ -139,3 +139,16 @@ CUDA 内存检查命令：
 ```
 
 请按自己的 Toolkit 路径调整。若受限环境隐藏了设备节点，应在可访问 GPU 的正常终端执行；只看到 CUDA 编译成功不能代替实卡测试。设计、同步规则和覆盖范围见 [CUDA 说明](cuda.md)。
+
+## 端到端生命周期测试
+
+```bash
+cmake --preset cuda-release -DCUDAToolkit_ROOT=/usr/local/cuda-12.8
+cmake --build --preset cuda-release --parallel
+ctest --preset cuda-release
+./build/cuda-release/kvdepot_cache_demo
+```
+
+`cuda-release` 使用 Release 构建，默认同样有 8 项测试。新增生命周期测试检查共享前缀、无尾部的完整命中、完全未命中、无效 block 大小，涵盖真实释放旧显存、重新分配、恢复字节正确性与未命中区域保持不变。
+
+只运行生命周期 GPU 场景：`ctest --preset cuda-release -L lifecycle --verbose`。使用 `--help` 查看演示参数，默认输出三轮耗时和 `validation=passed`。测量范围与结果解释见[生命周期说明](lifecycle.md)。

@@ -45,6 +45,15 @@
       "cacheVariables": {
         "KVDEPOT_ENABLE_CUDA": "ON"
       }
+    },
+    {
+      "name": "cuda-release",
+      "displayName": "Release CUDA lifecycle demo",
+      "inherits": "cuda",
+      "binaryDir": "${sourceDir}/build/cuda-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     }
   ],
   "buildPresets": [
@@ -63,6 +72,10 @@
     {
       "name": "cuda",
       "configurePreset": "cuda"
+    },
+    {
+      "name": "cuda-release",
+      "configurePreset": "cuda-release"
     }
   ],
   "testPresets": [
@@ -94,6 +107,13 @@
     {
       "name": "cuda",
       "configurePreset": "cuda",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cuda-release",
+      "configurePreset": "cuda-release",
       "output": {
         "outputOnFailure": true
       }

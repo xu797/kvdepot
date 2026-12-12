@@ -6,7 +6,7 @@ Inspired by LMCache, the project aims to organize KV data into reusable blocks, 
 
 ## Development status
 
-Stage 4: an optional CUDA backend saves caller-owned device buffers to the CPU host store and restores them through a bounded, reusable pinned staging slot. It provides explicit stream/event ordering and completion semantics. The core retains prefix planning, LRU eviction, statistics, CPU benchmarks, and sanitizer presets. Inference framework adapters are not implemented yet.
+Stage 5: a standalone CUDA lifecycle demo simulates KV production, saves blocks to host memory, releases the old GPU allocation, plans prefix reuse, and restores matching blocks into a new allocation. It reports separate cold lookup, host lookup, and completed transfer timings with byte-level validation. The core retains prefix planning, LRU eviction, statistics, CPU benchmarks, and sanitizer presets. Inference framework adapters are not implemented yet.
 
 ## Build and test
 
@@ -64,7 +64,7 @@ find include src cuda tests examples benchmarks -type f \( -name '*.cpp' -o -nam
 
 ## Documentation
 
-See the [roadmap](docs/roadmap.md), [API contracts](docs/api.md), [prefix design](docs/prefix.md), [testing guide](docs/testing.md), [CPU benchmarks](docs/benchmarks.md), and [CUDA design](docs/cuda.md). Documents under `docs/` are written in Chinese; all other repository content uses English.
+See the [roadmap](docs/roadmap.md), [API contracts](docs/api.md), [prefix design](docs/prefix.md), [testing guide](docs/testing.md), [CPU benchmarks](docs/benchmarks.md), [CUDA design](docs/cuda.md), and [lifecycle measurements](docs/lifecycle.md). Documents under `docs/` are written in Chinese; all other repository content uses English.
 
 ## Optional CUDA backend
 
@@ -80,3 +80,16 @@ ctest --preset cuda --verbose
 Use `-DCUDAToolkit_ROOT=/path/to/cuda` when multiple Toolkits are installed. Link `kvdepot::cuda` and include `kvdepot/cuda_transfer.hpp` for GPU transfers; `kvdepot::kvdepot` has no CUDA dependency. CUDA tests require a working device and fail rather than silently skip when one is unavailable.
 
 Each transfer object owns one pinned slot and allows one in-flight operation. Device memory remains caller-owned and must stay valid until completion. Cross-stream producers and consumers must use explicit events or synchronization. The example validates a synthetic 16 KiB round trip, without a model or inference workload.
+
+## End-to-end lifecycle demo
+
+```bash
+cmake --preset cuda-release
+cmake --build --preset cuda-release --parallel
+ctest --preset cuda-release
+./build/cuda-release/kvdepot_cache_demo
+```
+
+The default workload saves 512 KiB and restores 256 KiB for a shared prefix of 64 tokens, leaving 67 tokens uncached. One complete warmup precedes three measured rounds. Results include hardware, CUDA versions, block shape, capacity, timings, checksums, and verification that the uncached suffix was not overwritten.
+
+Use `--help` for workload options, `--reuse-blocks 8 --suffix-tokens 0` for a full hit, or `--reuse-blocks 0` for a total miss. Timings cover completed API operations, including host copies and bookkeeping; synthetic prefill does not represent model inference or inference speedup. See the [measurement guide](docs/lifecycle.md) for precise timing boundaries and reproducible commands.

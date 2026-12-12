@@ -1,5 +1,7 @@
 # CPU 性能基线
 
+本页记录阶段 3 的 CPU 微基准。阶段 5 的 GPU/host 端到端流程与独立计时见[生命周期演示](lifecycle.md)及[实测结果](lifecycle-results.md)。
+
 阶段 3 提供单线程 host store 微基准，分别测量插入、命中查询、未命中查询与读取副本。不需要 GPU、CUDA 或模型权重；这些结果不表示推理速度或 PCIe 带宽。
 
 ## 构建和运行

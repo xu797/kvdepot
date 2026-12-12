@@ -57,6 +57,13 @@ if(KVDEPOT_BUILD_EXAMPLES)
         add_executable(kvdepot_cuda_demo examples/cuda_roundtrip.cpp)
         target_link_libraries(kvdepot_cuda_demo PRIVATE kvdepot::cuda)
         kvdepot_enable_warnings(kvdepot_cuda_demo)
+        add_executable(kvdepot_cache_demo examples/cache_lifecycle.cpp)
+        target_link_libraries(kvdepot_cache_demo PRIVATE kvdepot::cuda)
+        target_compile_definitions(kvdepot_cache_demo PRIVATE
+            KVDEPOT_DEMO_BUILD_TYPE="$<CONFIG>"
+            KVDEPOT_DEMO_COMPILER="${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}"
+        )
+        kvdepot_enable_warnings(kvdepot_cache_demo)
     endif()
 endif()
 
@@ -91,6 +98,26 @@ if(BUILD_TESTING)
         kvdepot_enable_warnings(kvdepot_cuda_tests)
         add_test(NAME kvdepot_cuda_tests COMMAND kvdepot_cuda_tests)
         set_tests_properties(kvdepot_cuda_tests PROPERTIES LABELS "cuda" TIMEOUT 120)
+        if(KVDEPOT_BUILD_EXAMPLES)
+            foreach(scenario IN ITEMS shared full miss)
+                set(suffix_tokens 1)
+                if(scenario STREQUAL "shared")
+                    set(reuse_blocks 1)
+                elseif(scenario STREQUAL "full")
+                    set(reuse_blocks 3)
+                    set(suffix_tokens 0)
+                else()
+                    set(reuse_blocks 0)
+                endif()
+                add_test(NAME kvdepot_lifecycle_${scenario} COMMAND kvdepot_cache_demo
+                    --blocks 3 --reuse-blocks ${reuse_blocks} --block-tokens 4
+                    --suffix-tokens ${suffix_tokens} --layers 2 --kv-heads 2 --head-dim 8 --rounds 2)
+                set_tests_properties(kvdepot_lifecycle_${scenario}
+                    PROPERTIES LABELS "cuda;lifecycle" TIMEOUT 120)
+            endforeach()
+            add_test(NAME kvdepot_lifecycle_invalid COMMAND kvdepot_cache_demo --block-tokens 0)
+            set_tests_properties(kvdepot_lifecycle_invalid PROPERTIES WILL_FAIL TRUE)
+        endif()
     endif()
     if(KVDEPOT_BUILD_BENCHMARKS)
         add_test(NAME kvdepot_benchmark_smoke COMMAND kvdepot_host_bench
