@@ -14,7 +14,8 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "BUILD_TESTING": "ON",
-        "KVDEPOT_BUILD_EXAMPLES": "ON"
+        "KVDEPOT_BUILD_EXAMPLES": "ON",
+        "KVDEPOT_ENABLE_CUDA": "OFF"
       }
     },
     {
@@ -35,6 +36,15 @@
         "CMAKE_BUILD_TYPE": "Release",
         "KVDEPOT_BUILD_BENCHMARKS": "ON"
       }
+    },
+    {
+      "name": "cuda",
+      "displayName": "Debug build with CUDA transfers",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build/cuda",
+      "cacheVariables": {
+        "KVDEPOT_ENABLE_CUDA": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -49,6 +59,10 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda"
     }
   ],
   "testPresets": [
@@ -73,6 +87,13 @@
     {
       "name": "release",
       "configurePreset": "release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda",
       "output": {
         "outputOnFailure": true
       }

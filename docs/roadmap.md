@@ -51,13 +51,15 @@
 
 **实现说明：**公共 `HostStore` 隐藏内部容器，提供 `StoreStats` 快照与重置；明确空 payload、零容量、覆盖写入和分配失败行为。插入与读取采用失败时保留缓存状态的实现，并用分配失败注入测试验证。新增 Release CPU 微基准、Debug/ASan/UBSan 预设和 CI 矩阵。库本身不输出日志。详细约定见 [API 文档](api.md)，测量方法与本机初始结果见[性能基线](benchmarks.md)。
 
-### 阶段 4：可选 CUDA 内存与传输后端
+### 阶段 4：可选 CUDA 内存与传输后端（已完成）
 
 将 CUDA 作为可选构建功能，不让核心库依赖 CUDA。首先支持调用方设备缓冲区与 host store 之间的数据复制，再加入有上限的 pinned-host staging pool、显式 CUDA stream/event 和清楚的同步及生命周期约定。只有调用方能保证异步操作完成前缓冲区有效时，才使用异步复制。
 
 先用生成的测试数据和校验和验证传输，再连接模型推理。GPU 缓存容量与 host 缓存容量分别配置。3090 足以验证正确性和进行本机性能实验，但单卡结果不代表生产环境的规模化表现。
 
 **完成标准：**CUDA 测试验证 device-to-host 与 host-to-device 往返、容量限制和 staging buffer 复用；没有 CUDA 或关闭 CUDA 时，CPU 构建和测试仍然通过。
+
+**实现说明：**新增可选 `kvdepot::cuda` 库，`CudaTransfer` 持有固定容量的单槽位 pinned pool、独立 nonblocking stream 和完成 event。显存由调用方管理，支持异步开始、显式完成/取消、跨 stream event 依赖和 host store 提交。已在 RTX 3090、CUDA Runtime 12.8 上通过实卡测试和 16 KiB 往返示例；Compute Sanitizer 报告 0 errors、0 bytes leaked。关闭 CUDA 且禁用 Toolkit 查找时，CPU 构建和测试仍通过。容量、同步、错误和析构规则见 [CUDA 设计说明](cuda.md)。
 
 ### 阶段 5：端到端演示与性能测量
 

@@ -1,6 +1,6 @@
 # 本地测试指南
 
-当前阶段只测试 CPU host store，不需要 GPU、CUDA 或模型权重。
+默认预设测试 CPU host store，不需要 GPU、CUDA 或模型权重。阶段 4 新增可选 CUDA 预设，用真实 GPU 验证传输。
 
 ## 环境与构建
 
@@ -39,7 +39,7 @@ ctest --preset dev
 
 阶段 3 增加 `tests/host_store_contract_test.cpp`，验证累计统计和重置、主动删除不计淘汰、零容量与空 payload、覆盖写入拒绝后的 LRU、返回数据独立所有权、前缀查询的统计口径，以及内存分配失败时保留原缓存状态。故障注入只存在于该独立测试程序中，不为生产库增加 allocator 开关。
 
-开发预设不包含性能测量；Release 预设另外运行基准小工作负载和非法参数检查。当前不包含 CUDA 或真实推理测试。
+开发预设不包含性能测量；Release 预设另外运行基准小工作负载和非法参数检查。CUDA 测试通过独立预设启用，目前仍不包含真实推理测试。
 
 ## 查看详细结果与运行示例
 
@@ -111,8 +111,31 @@ ctest --preset release
 安装 `clang-format-18` 后，在仓库根目录运行：
 
 ```bash
-find include src tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
+find include src cuda tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
   | xargs -0 clang-format-18 --dry-run --Werror
 ```
 
 该命令只检查格式，不修改文件。GitHub Actions 执行 dev、sanitize、release 三套 CPU 构建/测试，以及同版本工具的格式检查。
+
+## CUDA 传输测试
+
+需要 CUDA Toolkit、可访问的 NVIDIA GPU 和工作正常的驱动。命令：
+
+```bash
+cmake --preset cuda
+cmake --build --preset cuda --parallel
+ctest --preset cuda --verbose
+./build/cuda/kvdepot_cuda_demo
+```
+
+预期 4 项通过：三套 CPU 行为测试和 `kvdepot_cuda_tests`。CUDA 程序会打印 GPU、Runtime/Driver 版本以及四组检查结果。只运行 GPU 部分可用 `ctest --preset cuda -L cuda --verbose`。无 GPU 时测试会失败，不会静默 skip。
+
+本机多 Toolkit 环境可在配置命令末尾加 `-DCUDAToolkit_ROOT=/usr/local/cuda-12.8`。示例应输出 `restored_bytes=16384`、`pinned_capacity=16384`、`host_bytes=16384` 和 `validation=passed`。
+
+CUDA 内存检查命令：
+
+```bash
+/usr/local/cuda-12.8/bin/compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1 ./build/cuda/kvdepot_cuda_tests
+```
+
+请按自己的 Toolkit 路径调整。若受限环境隐藏了设备节点，应在可访问 GPU 的正常终端执行；只看到 CUDA 编译成功不能代替实卡测试。设计、同步规则和覆盖范围见 [CUDA 说明](cuda.md)。

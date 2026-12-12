@@ -6,7 +6,7 @@ Inspired by LMCache, the project aims to organize KV data into reusable blocks, 
 
 ## Development status
 
-Stage 3: the CPU host store provides explicit ownership/error contracts, cumulative statistics, and allocation-failure safety behind a private implementation. Prefix planning finds the longest contiguous sequence of complete blocks available for every layer, using full preceding context and collision-safe key equality. Release microbenchmarks and sanitizer presets are available. CUDA transfers and inference framework adapters are not implemented yet.
+Stage 4: an optional CUDA backend saves caller-owned device buffers to the CPU host store and restores them through a bounded, reusable pinned staging slot. It provides explicit stream/event ordering and completion semantics. The core retains prefix planning, LRU eviction, statistics, CPU benchmarks, and sanitizer presets. Inference framework adapters are not implemented yet.
 
 ## Build and test
 
@@ -58,10 +58,25 @@ It demonstrates full hits, partial tails, shared prefixes, and changed context u
 Formatting checks use `clang-format-18`:
 
 ```bash
-find include src tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
+find include src cuda tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
   | xargs -0 clang-format-18 --dry-run --Werror
 ```
 
 ## Documentation
 
-See the [roadmap](docs/roadmap.md), [API contracts](docs/api.md), [prefix design](docs/prefix.md), [testing guide](docs/testing.md), and [CPU benchmarks](docs/benchmarks.md). Documents under `docs/` are written in Chinese; all other repository content uses English.
+See the [roadmap](docs/roadmap.md), [API contracts](docs/api.md), [prefix design](docs/prefix.md), [testing guide](docs/testing.md), [CPU benchmarks](docs/benchmarks.md), and [CUDA design](docs/cuda.md). Documents under `docs/` are written in Chinese; all other repository content uses English.
+
+## Optional CUDA backend
+
+CUDA is disabled by default. With a CUDA Toolkit and a visible NVIDIA GPU:
+
+```bash
+cmake --preset cuda
+cmake --build --preset cuda --parallel
+ctest --preset cuda --verbose
+./build/cuda/kvdepot_cuda_demo
+```
+
+Use `-DCUDAToolkit_ROOT=/path/to/cuda` when multiple Toolkits are installed. Link `kvdepot::cuda` and include `kvdepot/cuda_transfer.hpp` for GPU transfers; `kvdepot::kvdepot` has no CUDA dependency. CUDA tests require a working device and fail rather than silently skip when one is unavailable.
+
+Each transfer object owns one pinned slot and allows one in-flight operation. Device memory remains caller-owned and must stay valid until completion. Cross-stream producers and consumers must use explicit events or synchronization. The example validates a synthetic 16 KiB round trip, without a model or inference workload.
