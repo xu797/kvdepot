@@ -884,6 +884,10 @@ source = { virtual = "." }
 default-groups = []
 
 [package.dev-dependencies]
+bindings = [
+    { name = "pybind11" },
+    { name = "pytest" },
+]
 vllm = [
     { name = "pybind11" },
     { name = "pytest" },
@@ -893,6 +897,10 @@ vllm = [
 [package.metadata]
 
 [package.metadata.requires-dev]
+bindings = [
+    { name = "pybind11", specifier = "==3.0.1" },
+    { name = "pytest", specifier = "==8.4.2" },
+]
 vllm = [
     { name = "pybind11", specifier = "==3.0.1" },
     { name = "pytest", specifier = "==8.4.2" },

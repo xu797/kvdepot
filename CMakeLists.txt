@@ -6,6 +6,7 @@ option(KVDEPOT_BUILD_EXAMPLES "Build example programs" ON)
 option(KVDEPOT_BUILD_BENCHMARKS "Build CPU microbenchmarks" OFF)
 option(KVDEPOT_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(KVDEPOT_ENABLE_CUDA "Build the optional CUDA transfer backend" OFF)
+option(KVDEPOT_BUILD_PYTHON "Build the optional CPU-only Python binding" OFF)
 
 if(KVDEPOT_ENABLE_SANITIZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" OR MSVC)
@@ -35,6 +36,18 @@ target_include_directories(
 )
 
 kvdepot_enable_warnings(kvdepot)
+
+if(KVDEPOT_BUILD_PYTHON)
+    find_package(Python 3.11 REQUIRED COMPONENTS Interpreter Development.Module)
+    execute_process(COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
+        OUTPUT_VARIABLE pybind11_DIR OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY)
+    find_package(pybind11 3.0 CONFIG REQUIRED)
+    set_target_properties(kvdepot PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    pybind11_add_module(_kvdepot bindings/python.cpp)
+    target_link_libraries(_kvdepot PRIVATE kvdepot::kvdepot)
+    kvdepot_enable_warnings(_kvdepot)
+endif()
 
 if(KVDEPOT_ENABLE_CUDA)
     # Runtime copies need no kernels or CUDA language compilation. Keeping this

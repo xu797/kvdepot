@@ -1,0 +1,88 @@
+"""Binding ownership and scheduler inventory contracts; no GPU required."""
+
+import pytest
+
+from kvdepot_vllm.cache import BlockCache, matched_tokens, native
+
+
+def config(capacity=32):
+    result = native.CacheConfig()
+    result.model_id = "test-model/revision/logical-HNC"
+    result.num_layers = 2
+    result.num_kv_heads = 1
+    result.head_dim = 1
+    result.block_tokens = 2
+    result.max_bytes = capacity
+    return result
+
+
+def test_binary_bytes_ownership_and_miss():
+    cache = BlockCache(config())
+    keys = cache.keys([1, 2])
+    payload = bytes([0, 255, 128, 0])
+    cache.put_block([1, 2], keys, [payload, b"abcd"])
+    snapshot = cache.read_block(keys)
+    cache.store.clear()
+    assert snapshot == [payload, b"abcd"]
+    assert cache.store.get(keys[0]) is None
+    assert cache.inventory() == ()
+    assert cache.store.stats()["bytes_read"] == 8
+
+
+def test_partial_layer_eviction_is_not_advertised():
+    cache = BlockCache(config(capacity=12))
+    first = cache.keys([1, 2])
+    cache.put_block([1, 2], first, [b"aaaa", b"bbbb"])
+    second = cache.keys([3, 4])
+    cache.put_block([3, 4], second, [b"cccc", b"dddd"])
+    # One old layer remains, but it is insufficient to reconstruct a block.
+    assert cache.store.contains(first[1])
+    assert cache.inventory() == ((3, 4),)
+    assert cache.store.bytes_used == 12
+    assert cache.store.stats()["evictions"] == 1
+    with pytest.raises(RuntimeError, match="no longer resident"):
+        cache.read_block(first)
+
+
+def test_capacity_smaller_than_all_layers_skips_block():
+    cache = BlockCache(config(capacity=7))
+    assert not cache.put_block([1, 2], cache.keys([1, 2]), [b"aaaa", b"bbbb"])
+    assert cache.store.bytes_used == 0
+    assert cache.inventory() == ()
+
+
+def test_native_store_zero_capacity():
+    # Key configuration requires a positive budget; HostStore itself supports
+    # an independent zero capacity to disable storage.
+    key = native.make_block_keys(config(), [1, 2])[0]
+    store = native.HostStore(0)
+    assert store.put(key, b"aaaa") == native.PutStatus.rejected_too_large
+    assert store.get(key) is None
+    assert store.bytes_used == 0
+
+
+def test_prefix_identity_and_last_token_recomputation():
+    cache = BlockCache(config())
+    tokens = [1, 2, 3, 4]
+    keys = cache.keys(tokens)
+    cache.put_block(tokens[:2], keys[:2], [b"aaaa", b"bbbb"])
+    cache.put_block(tokens, keys[2:], [b"cccc", b"dddd"])
+    inventory = set(cache.inventory())
+    assert matched_tokens(inventory, tokens, 2) == 2
+    assert matched_tokens(inventory, tokens + [5], 2) == 4
+    assert matched_tokens(inventory, [1, 2, 9, 4, 5], 2) == 2
+    assert matched_tokens(inventory, [9, 2, 3, 4, 5], 2) == 0
+    assert matched_tokens({tuple(tokens)}, tokens + [5], 2) == 0
+    assert matched_tokens(inventory, [], 2) == 0
+    assert native.plan_prefix(cache.store, cache.config, tokens + [5]).cached_tokens == 4
+    # Matching the current block alone cannot substitute for matching its past.
+    assert native.plan_prefix(cache.store, cache.config, [9, 2, 3, 4, 5]).cached_tokens == 0
+
+
+def test_invalid_config_and_token_range():
+    invalid = config()
+    invalid.num_layers = 0
+    with pytest.raises(ValueError):
+        native.make_block_keys(invalid, [1, 2])
+    with pytest.raises((TypeError, OverflowError)):
+        native.make_block_keys(config(), [2**40, 2])

@@ -1,6 +1,6 @@
 # 本地测试指南
 
-阶段 6 的真实模型基线使用独立 uv 环境和本地模型，运行方式见 [vLLM 环境与推理基线](vllm.md)。该检查未启用 kvdepot connector，不属于默认 CTest。
+阶段 6 使用独立 uv 环境提供 CPU Python 绑定测试和真实 vLLM 缓存复用测试，构建及运行命令见 [vLLM 适配与验证](vllm.md)。`baseline.py` 检查无 connector 的推理；`validate.py` 对比无缓存、host 复用和淘汰场景。GPU 集成测试不属于默认 CTest；CPU 绑定测试有独立 CI job。
 
 默认预设测试 CPU host store，不需要 GPU、CUDA 或模型权重。阶段 4 新增可选 CUDA 预设，用真实 GPU 验证传输。
 
@@ -113,7 +113,7 @@ ctest --preset release
 安装 `clang-format-18` 后，在仓库根目录运行：
 
 ```bash
-find include src cuda tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
+find include src cuda tests examples benchmarks bindings -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
   | xargs -0 clang-format-18 --dry-run --Werror
 ```
 

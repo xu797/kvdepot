@@ -69,13 +69,13 @@
 
 **实现说明：**新增 `kvdepot_cache_demo` 和 `cuda-release` 预设，串联合成 KV 上传、保存到 host、真实释放旧显存、前缀规划、新显存分配和恢复。分别记录空缓存查询、host 查询及两方向传输 API 完成耗时，逐字节校验恢复内容和未命中区域。3090 上 8 项测试通过，Compute Sanitizer 报告 0 errors、0 bytes leaked；CPU-only 测试仍通过。使用方式与计时边界见[生命周期演示](lifecycle.md)，两组本机基线及原始输出见[测量结果](lifecycle-results.md)。当前不执行真实模型 prefill，也不据合成耗时声称推理加速比。
 
-### 阶段 6：推理框架适配（进行中）
+### 阶段 6：推理框架适配（限定范围内已完成）
 
 等库的 API 稳定后，再为一个推理运行时实现范围明确的适配层。先选定具体框架和版本，再记录运行时如何提供 KV tensor，以及它的布局如何映射到本库的数据块。可以使用小型 C ABI 或框架专用桥接，避免核心库依赖大型运行时。
 
 **完成标准：**集成测试运行短 prompt，复用缓存前缀，并在确定性设置下验证生成结果与未命中缓存时一致。适配层保持可选并固定兼容版本。
 
-**当前进展：**选定 vLLM 0.35.0，使用 uv 管理独立 Python 3.11 环境，增加本地小模型的离线推理基线。基线关闭内部 prefix caching 并比较两次贪心生成的 token ID；C++ binding 和外部 KV connector 尚未实现。环境、运行命令及后续验收见 [vLLM 适配说明](vllm.md)。
+**实现说明：**固定 vLLM 0.35.0 和 uv/Python 3.11 环境，提供可选 CPU-only pybind11 绑定和外部 `KvDepotConnector`。worker 独占 C++ HostStore，将保存完成且未淘汰的全层 block 清单回传 scheduler；PyTorch 完成同步 GPU/CPU 搬运。限定单卡、单请求、FP16 Qwen2、完整 prefill、无内部 prefix caching。在 RTX 3090 上，重复请求恢复 48 token、共享前缀恢复 32 token，恢复内容逐字节一致，生成 token 与无 connector 对照一致；整块边界、全未命中和小容量淘汰场景也通过。此版本不包含异步传输优化或性能加速结论。安装、限制、设计及测试见 [vLLM 适配说明](vllm.md)。
 
 ### 后续候选功能
 

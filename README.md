@@ -1,12 +1,12 @@
 # kvdepot
 
-`kvdepot` is an educational C++ project for storing and reusing LLM KV cache data. It starts with a small, testable implementation on a single machine, with CUDA transfers and inference framework adapters planned for later stages.
+`kvdepot` is an educational C++ project for storing and reusing LLM KV cache data. It provides a small, testable CPU store, optional CUDA transfers, and an experimental vLLM adapter for a single GPU.
 
 Inspired by LMCache, the project aims to organize KV data into reusable blocks, identify cached blocks by model context and token prefix, and transfer data between host and GPU memory. It is not a drop-in LMCache replacement.
 
 ## Development status
 
-Stage 5: a standalone CUDA lifecycle demo simulates KV production, saves blocks to host memory, releases the old GPU allocation, plans prefix reuse, and restores matching blocks into a new allocation. It reports separate cold lookup, host lookup, and completed transfer timings with byte-level validation. The core retains prefix planning, LRU eviction, statistics, CPU benchmarks, and sanitizer presets. Inference framework adapters are not implemented yet.
+Stage 6: an optional CPU-only Python binding connects the C++ HostStore to vLLM 0.35.0. The adapter supports synchronous, single-request FP16 Qwen2 inference, with worker-to-scheduler availability reporting and real host KV reuse verified on an RTX 3090. The core retains prefix planning, LRU eviction, statistics, CPU benchmarks, sanitizer presets, and the standalone CUDA lifecycle demo. The adapter uses PyTorch for synchronous transfers; it is a correctness-first implementation without inference speedup claims.
 
 ## Build and test
 
@@ -58,7 +58,7 @@ It demonstrates full hits, partial tails, shared prefixes, and changed context u
 Formatting checks use `clang-format-18`:
 
 ```bash
-find include src cuda tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
+find include src cuda tests examples benchmarks bindings -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
   | xargs -0 clang-format-18 --dry-run --Werror
 ```
 
@@ -77,7 +77,22 @@ uv sync --locked --group vllm --cache-dir .cache/uv
   --model /absolute/path/to/Qwen2.5-0.5B-Instruct
 ```
 
-The offline baseline checks identical token IDs across two greedy generations with vLLM prefix caching disabled. Results are written to `build/vllm/baseline.json`. It requires a visible NVIDIA GPU and complete local model files. The kvdepot connector is not implemented yet; this check does not demonstrate host KV reuse. See the [setup and validation guide](docs/vllm.md).
+The offline baseline checks identical token IDs across two greedy generations with vLLM prefix caching disabled. Results are written to `build/vllm/baseline.json`. It requires a visible NVIDIA GPU and complete local model files.
+
+Build the C++ binding and validate actual host reuse:
+
+```bash
+cmake -S . -B build/python -DCMAKE_BUILD_TYPE=Release \
+  -DKVDEPOT_BUILD_PYTHON=ON -DKVDEPOT_ENABLE_CUDA=OFF \
+  -DPython_EXECUTABLE="$PWD/.venv/bin/python"
+cmake --build build/python --parallel
+export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm${PYTHONPATH:+:$PYTHONPATH}"
+.venv/bin/python -m pytest tests/python -q
+.venv/bin/python integrations/vllm/validate.py \
+  --model /absolute/path/to/Qwen2.5-0.5B-Instruct
+```
+
+Validation compares independent baseline, connector, and small-capacity eviction runs, checks exact output token IDs, and verifies restored KV bytes after poisoning destination blocks. Results and logs are in `build/vllm/integration/`. The adapter requires single-GPU eager execution, one active request, full attention, and disabled chunked prefill, asynchronous scheduling, and internal prefix caching. See the [setup, design, and validation guide](docs/vllm.md) for the full supported scope.
 
 ## Optional CUDA backend
 

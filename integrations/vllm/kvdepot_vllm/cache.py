@@ -1,0 +1,53 @@
+"""Own C++ payloads and publish only complete, still-resident layer groups."""
+
+import _kvdepot as native
+
+
+class BlockCache:
+    def __init__(self, config: native.CacheConfig):
+        self.config = config
+        self.store = native.HostStore(config.max_bytes)
+        self._candidates = {}
+
+    def keys(self, tokens: list[int]) -> list[native.BlockKey]:
+        return native.make_block_keys(self.config, tokens)
+
+    def put_block(self, prefix: list[int], keys: list[native.BlockKey],
+                  payloads: list[bytes]) -> bool:
+        """Publish after all layers commit; partial eviction is never a hit."""
+        if len(keys) != self.config.num_layers or len(payloads) != len(keys):
+            raise ValueError("A block must include every layer")
+        if sum(map(len, payloads)) > self.store.capacity_bytes:
+            return False
+        for key, payload in zip(keys, payloads):
+            status = self.store.put(key, payload)
+            if status not in (native.PutStatus.inserted, native.PutStatus.replaced):
+                raise RuntimeError(f"HostStore rejected KV payload: {status}")
+        self._candidates[tuple(prefix)] = keys
+        self.inventory()  # Bound metadata growth along with payload eviction.
+        return True
+
+    def inventory(self) -> tuple[tuple[int, ...], ...]:
+        self._candidates = {
+            prefix: keys for prefix, keys in self._candidates.items()
+            if all(self.store.contains(key) for key in keys)
+        }
+        return tuple(self._candidates)
+
+    def read_block(self, keys: list[native.BlockKey]) -> list[bytes]:
+        payloads = [self.store.get(key) for key in keys]
+        if any(payload is None for payload in payloads):
+            # Scheduling has already skipped prefill. Continuing would use
+            # uninitialized KV, so fail the step instead of pretending a miss.
+            raise RuntimeError("Advertised KV block is no longer resident")
+        return payloads
+
+
+def matched_tokens(inventory: set[tuple[int, ...]], tokens: list[int], block_size: int) -> int:
+    """Leave at least one prompt token to compute the next-token logits."""
+    end = 0
+    for candidate in range(block_size, len(tokens), block_size):
+        if tuple(tokens[:candidate]) not in inventory:
+            break
+        end = candidate
+    return end

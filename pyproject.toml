@@ -11,6 +11,10 @@ vllm = [
     "pybind11==3.0.1",
     "pytest==8.4.2",
 ]
+bindings = [
+    "pybind11==3.0.1",
+    "pytest==8.4.2",
+]
 
 [tool.uv]
 package = false

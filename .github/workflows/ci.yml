@@ -20,6 +20,28 @@ jobs:
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
 
+  python-binding:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.6'
+      - name: Install CPU binding dependencies
+        run: uv sync --locked --only-group bindings
+      - name: Build CPU binding
+        run: |
+          cmake -S . -B build/python -DCMAKE_BUILD_TYPE=Release \
+            -DKVDEPOT_BUILD_PYTHON=ON -DPython_EXECUTABLE="$PWD/.venv/bin/python"
+          cmake --build build/python --parallel
+      - name: Test binding and core
+        run: |
+          PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm" .venv/bin/python -m pytest tests/python -q
+          ctest --test-dir build/python --output-on-failure
+
   format:
     runs-on: ubuntu-24.04
     steps:
@@ -27,4 +49,4 @@ jobs:
       - name: Install clang-format
         run: sudo apt-get update && sudo apt-get install --yes clang-format-18
       - name: Check formatting
-        run: find include src cuda tests examples benchmarks -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 | xargs -0 clang-format-18 --dry-run --Werror
+        run: find include src cuda tests examples benchmarks bindings -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 | xargs -0 clang-format-18 --dry-run --Werror

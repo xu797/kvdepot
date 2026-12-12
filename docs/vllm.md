@@ -1,6 +1,6 @@
-# vLLM 环境与推理基线
+# vLLM 适配与验证
 
-阶段 6 首先验证真实模型能在固定版本的 vLLM 中运行，再接入 C++ 缓存。当前脚本没有启用 kvdepot connector；重复生成一致只能证明基线可运行，不能证明 host KV 复用或推理加速。
+阶段 6 已实现可选 pybind11 绑定和 `KvDepotConnector`，连接 vLLM 0.35.0 与 C++ `HostStore`。本版限定单 GPU、单请求、同步执行的 FP16 Qwen2 场景，已用 Qwen2.5-0.5B-Instruct 验证实际 KV 保存与恢复。`baseline.py` 仍是不带 connector 的环境检查；`validate.py` 才执行缓存集成验证。本版不据正确性测试声称推理加速。
 
 ## 独立环境
 
@@ -62,11 +62,92 @@ PY
 
 本机于 2026-12-12 在上述 RTX 3090 环境完成验证：使用 Qwen2.5-0.5B-Instruct 的 `7ae557604adf67be50417f59c2c2f167def9a775` snapshot，输入 45 个 token，两次各生成 24 个 token，ID 完全一致，进程退出码为 0。原始结果保存在 `build/vllm/baseline.json`。这里只验证执行和重复输出一致性，不评估模型回答的知识正确性。
 
-## 后续适配验收
+## 构建 C++ Python 绑定
 
-1. 提供可选 C++ Python binding，保持核心库不依赖 vLLM。
-2. 明确 attention KV tensor 的形状、stride、block 映射和同步边界。
-3. 实现固定版本的外部 KV connector，并处理 scheduler 与 worker 之间的缓存可用性信息；不能把两个独立的 HostStore 当成共享缓存。
-4. 在内部 prefix caching 关闭的情况下，记录实际保存、恢复字节数，验证重复和共享前缀请求的输出 token 与基线一致，再测量耗时。
+已有 vLLM 环境包含所需的 pybind11 和 pytest，无需额外下载依赖。在仓库根目录执行：
 
-完成上述缓存复用验证后，才将阶段 6 标记为完成。
+```bash
+cmake -S . -B build/python -DCMAKE_BUILD_TYPE=Release \
+  -DKVDEPOT_BUILD_PYTHON=ON -DKVDEPOT_ENABLE_CUDA=OFF \
+  -DPython_EXECUTABLE="$PWD/.venv/bin/python"
+cmake --build build/python --parallel
+export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm${PYTHONPATH:+:$PYTHONPATH}"
+.venv/bin/python -m pytest tests/python -q
+ctest --test-dir build/python --output-on-failure
+```
+
+`_kvdepot` 仅链接 CPU 核心库，不链接 PyTorch、libtorch 或 CUDA runtime。绑定保留 GIL，避免同时调用非线程安全的 `HostStore`；`put` 复制 Python bytes，`get` 返回独立 bytes，未命中返回 `None`。核心 CPU 构建仍不需要 Python 或 pybind11。
+
+CPU CI 通过 `uv sync --locked --only-group bindings` 只安装绑定测试依赖，不下载 vLLM、PyTorch 或模型。已有 vLLM 的开发环境不要执行该精简同步命令，否则 uv 会移除不在该组中的包。
+
+## 一键验证真实缓存复用
+
+保持上面的 `PYTHONPATH` 设置，运行：
+
+```bash
+.venv/bin/python integrations/vllm/validate.py \
+  --model /absolute/path/to/Qwen2.5-0.5B-Instruct
+```
+
+该命令串行启动、退出三个独立引擎：无 connector 的对照组、64 MiB host 缓存组、仅能容纳两个完整 KV block 的淘汰组。每个引擎都关闭 GPU prefix caching、chunked prefill 和异步调度，固定 block 为 16 token、FlashAttention、eager、`temperature=0`，每次最多生成 12 个 token。所有模型数据均从本地读取。
+
+每组依次执行冷请求、重复请求、共享前缀、整块边界和全未命中请求。脚本逐一比较各组生成的 token ID，并检查真实传输字节、容量上限及淘汰计数。最后输出 `validation: "passed"`。结果位于 `build/vllm/integration/`：
+
+- `baseline.json`、`connector.json`、`eviction.json`：配置、prompt/output token、逐请求前后计数及 tensor shape/stride。
+- 同名 `.log`：各引擎完整日志，失败时脚本报告对应路径。
+- `summary.json`：汇总校验结果。新一轮运行首先写入 `running`，避免失败后误读上一次的成功结果。
+
+测试设置 `verify_restores=True`：恢复前把本请求目标 block 填为 NaN，然后从 C++ host 缓存恢复，回读逐字节比较。该额外传输只用于验证，不计入 `saved_bytes`；单独计入 `verified_bytes`。这能证明结果不依赖显存中残留的原 KV。
+
+## 适配层如何工作
+
+建议按以下顺序阅读代码：
+
+1. `bindings/python.cpp`：最小 CPU 字节接口、配置、key 生成和统计。
+2. `integrations/vllm/kvdepot_vllm/cache.py`：完整层组的可用性、容量不足跳过，以及最后一个 prompt token 的处理。
+3. `integrations/vllm/kvdepot_vllm/connector.py`：scheduler/worker hook 和 tensor 搬运。
+4. `integrations/vllm/validate.py`：独立对照组、实际复用及淘汰验证。
+
+只有 worker 创建 `HostStore` 并拥有 KV payload。scheduler 持有的是 worker 回传的完整可用前缀集合，绝不创建另一份 payload store 来推测命中。worker 在每一步完成保存后，核对候选 block 的所有 layer key 是否仍在 C++ store，剔除被淘汰或缺层的块，再通过 `KVConnectorWorkerMetadata` 回传整个可用集合。
+
+本版仅同步调度，单步只有一个请求，并且先完成恢复、再执行 forward、最后保存；没有后台写入或淘汰。因此从调度决定到恢复期间，不存在另一请求修改 host 缓存的窗口。若恢复仍发现数据缺失或长度不对，直接使该步失败，不继续使用未初始化 KV。这些约束是正确性前提，不能只把 `max_num_seqs` 改大就用于并发推理。
+
+保存对象是 prefill 已完成的整块 prompt KV，不保存 decode 新生成的 token，也不保存不完整尾块。查找从首块开始，遇到缺口立即停止。即便整个 prompt 都命中，也至少留一个 token 计算 logits：48 token、block=16 的整块 prompt 最多复用 32 token；53 token 的 prompt 最多复用 48 token。
+
+vLLM 0.35.0 的每层逻辑 view 是 `[B, H, N, 2D]`。实测物理布局为 `LBNHC`，shape `[38656, 2, 16, 128]`，stride `[4096, 128, 256, 1]`，不能把每个逻辑 view 误当成连续内存。保存通过 `tensor[block_id].cpu().contiguous()` 规范化为逻辑 `[H,N,2D]` 字节；恢复先还原相同形状，再 `copy_` 到原 stride 的 view。层名排序在一次引擎生命周期内固定，并纳入模型命名空间。
+
+CUDA 搬运由当前 PyTorch runtime 执行，`wait_for_save` 在 forward 后显式同步，`start_load_kv` 在 forward 前完成恢复。这样第一版无需把阶段 4 的 CUDA 12.8 `CudaTransfer` 与 PyTorch CUDA 13.0 runtime 混合链接。代价是同步、打包和 Python/C++ 之间的额外复制；未来优化 pinned buffer 或异步传输时需重新设计生命周期和调度预留。
+
+connector 的 `capacity_bytes` 必须是正整数，因为 key 配置要求有效的正容量；底层独立 `HostStore` 仍允许零容量。容量只限制 C++ 常驻 payload，不包括 key、scheduler 清单、Python 对象和临时传输副本。一个完整 block 的全部层超过容量时跳过保存。C++ 仍按单层 key 执行 LRU，可能留下缺层 block；这些残留占用容量，但不会被报告为可复用。统计中的 lookup 包含可用性核对，不能直接等同于用户请求数。
+
+## 手动启用 connector
+
+使用 `kvdepot_vllm.runtime.prepare_runtime()` 和 `engine_config(model_path)` 获取上述运行设置，然后向 `LLM` 配置增加：
+
+```python
+config["kv_transfer_config"] = {
+    "kv_connector": "KvDepotConnector",
+    "kv_connector_module_path": "kvdepot_vllm.connector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+        "capacity_bytes": 64 * 1024 * 1024,
+        "verify_restores": False,
+    },
+}
+```
+
+不支持多 GPU、并发 batch、异步调度、chunked prefill、抢占恢复、混合/滑窗 attention、量化 KV、LoRA、推测解码、多模态、prompt embedding、cache salt、prompt logprobs 或请求级 KV 传输参数；遇到相应配置或请求会报错。缓存仅在本引擎 worker 生命周期内存在，不跨进程共享、不落盘。诊断 RPC 扩展仅供验证脚本读取计数，不是服务接口。
+
+## 本机集成结果
+
+2026-12-12，RTX 3090、vLLM 0.35.0、PyTorch 2.14.0+cu130、上述本地 Qwen2.5 snapshot：
+
+| 场景 | prompt token | 复用 token | 保存字节 | 恢复字节 | 与无 connector 输出一致 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 冷请求 | 53 | 0 | 589824 | 0 | 是 |
+| 重复请求 | 53 | 48 | 0 | 589824 | 是 |
+| 共享前缀 | 53 | 32 | 196608 | 393216 | 是 |
+| 整块边界 | 48 | 32 | 0 | 393216 | 是 |
+| 全未命中 | 53 | 0 | 589824 | 0 | 是 |
+
+每个 token 的全层 KV 为 `24 × 2 × 2 × 64 × 2 = 12288` 字节。小容量组设为 393216 字节，只能放两个全层 block；上述五次请求都因前缀首块缺失而不恢复，仍与对照输出一致，并记录到 312 次单层 key 淘汰。绑定 CPU 测试覆盖 bytes 所有权、缺层淘汰、容量不足/零容量、前缀身份和整块边界。
