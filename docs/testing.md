@@ -1,5 +1,7 @@
 # 本地测试指南
 
+阶段 6 的真实模型基线使用独立 uv 环境和本地模型，运行方式见 [vLLM 环境与推理基线](vllm.md)。该检查未启用 kvdepot connector，不属于默认 CTest。
+
 默认预设测试 CPU host store，不需要 GPU、CUDA 或模型权重。阶段 4 新增可选 CUDA 预设，用真实 GPU 验证传输。
 
 ## 环境与构建

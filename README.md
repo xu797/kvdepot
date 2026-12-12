@@ -66,6 +66,19 @@ find include src cuda tests examples benchmarks -type f \( -name '*.cpp' -o -nam
 
 See the [roadmap](docs/roadmap.md), [API contracts](docs/api.md), [prefix design](docs/prefix.md), [testing guide](docs/testing.md), [CPU benchmarks](docs/benchmarks.md), [CUDA design](docs/cuda.md), and [lifecycle measurements](docs/lifecycle.md). Documents under `docs/` are written in Chinese; all other repository content uses English.
 
+## Optional vLLM baseline
+
+Stage 6 starts with an isolated Linux x86_64, Python 3.11 environment pinned to vLLM 0.35.0. Install the optional dependencies with uv, then run a local Qwen2.5-0.5B-Instruct snapshot:
+
+```bash
+UV_HTTP_TIMEOUT=600 UV_CONCURRENT_DOWNLOADS=2 \
+uv sync --locked --group vllm --cache-dir .cache/uv
+.venv/bin/python integrations/vllm/baseline.py \
+  --model /absolute/path/to/Qwen2.5-0.5B-Instruct
+```
+
+The offline baseline checks identical token IDs across two greedy generations with vLLM prefix caching disabled. Results are written to `build/vllm/baseline.json`. It requires a visible NVIDIA GPU and complete local model files. The kvdepot connector is not implemented yet; this check does not demonstrate host KV reuse. See the [setup and validation guide](docs/vllm.md).
+
 ## Optional CUDA backend
 
 CUDA is disabled by default. With a CUDA Toolkit and a visible NVIDIA GPU:
