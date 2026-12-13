@@ -79,28 +79,29 @@ PYBIND11_MODULE(_kvdepot, module) {
                  }
                  return store.put(key, std::move(payload));
              })
-        .def("put_buffer", [](HostStore& store, const BlockKey& key, py::buffer input) {
-            py::buffer_info info = input.request();
-            if (info.size <= 0 || info.itemsize <= 0) {
-                return store.put(key, {});
-            }
-            py::ssize_t expected_stride = info.itemsize;
-            for (py::ssize_t dimension = info.ndim; dimension-- > 0;) {
-                if (info.shape[static_cast<std::size_t>(dimension)] > 1 &&
-                    info.strides[static_cast<std::size_t>(dimension)] != expected_stride) {
-                    throw std::invalid_argument("Payload buffer must be C-contiguous");
-                }
-                expected_stride *= info.shape[static_cast<std::size_t>(dimension)];
-            }
-            if (info.ndim == 0) {
-                throw std::invalid_argument("Payload buffer must be C-contiguous");
-            }
-            const auto byte_count = static_cast<std::size_t>(info.size) *
-                                   static_cast<std::size_t>(info.itemsize);
-            ByteBuffer payload(byte_count);
-            std::memcpy(payload.data(), info.ptr, byte_count);
-            return store.put(key, std::move(payload));
-        })
+        .def("put_buffer",
+             [](HostStore& store, const BlockKey& key, py::buffer input) {
+                 py::buffer_info info = input.request();
+                 if (info.size <= 0 || info.itemsize <= 0) {
+                     return store.put(key, {});
+                 }
+                 py::ssize_t expected_stride = info.itemsize;
+                 for (py::ssize_t dimension = info.ndim; dimension-- > 0;) {
+                     if (info.shape[static_cast<std::size_t>(dimension)] > 1 &&
+                         info.strides[static_cast<std::size_t>(dimension)] != expected_stride) {
+                         throw std::invalid_argument("Payload buffer must be C-contiguous");
+                     }
+                     expected_stride *= info.shape[static_cast<std::size_t>(dimension)];
+                 }
+                 if (info.ndim == 0) {
+                     throw std::invalid_argument("Payload buffer must be C-contiguous");
+                 }
+                 const auto byte_count =
+                     static_cast<std::size_t>(info.size) * static_cast<std::size_t>(info.itemsize);
+                 ByteBuffer payload(byte_count);
+                 std::memcpy(payload.data(), info.ptr, byte_count);
+                 return store.put(key, std::move(payload));
+             })
         .def("get",
              [](HostStore& store, const BlockKey& key) -> py::object {
                  auto payload = store.get(key);
@@ -109,13 +110,14 @@ PYBIND11_MODULE(_kvdepot, module) {
                  }
                  return py::bytes(reinterpret_cast<const char*>(payload->data()), payload->size());
              })
-        .def("get_view", [](HostStore& store, const BlockKey& key) -> py::object {
-            auto payload = store.get(key);
-            if (!payload) {
-                return py::none();
-            }
-            return py::cast(std::make_unique<OwnedPayload>(std::move(*payload)));
-        })
+        .def("get_view",
+             [](HostStore& store, const BlockKey& key) -> py::object {
+                 auto payload = store.get(key);
+                 if (!payload) {
+                     return py::none();
+                 }
+                 return py::cast(std::make_unique<OwnedPayload>(std::move(*payload)));
+             })
         .def("contains", &HostStore::contains)
         .def("erase", &HostStore::erase)
         .def("clear", &HostStore::clear)
