@@ -1,8 +1,10 @@
 #include "kvdepot/host_store.hpp"
 
+#include <algorithm>
 #include <iterator>
 #include <limits>
 #include <list>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -112,6 +114,26 @@ std::optional<ByteBuffer> HostStore::get(const BlockKey& key) {
     state.record_lookup(true);
     add_counter(state.counters.bytes_read, result.size());
     return result;
+}
+
+std::size_t HostStore::copy_to(const BlockKey& key,
+                               std::span<std::byte> destination) {
+    auto& state = *impl_;
+    const auto found = state.index.find(key);
+    if (found == state.index.end()) {
+        state.record_lookup(false);
+        return 0;
+    }
+
+    const auto& payload = found->second->payload;
+    if (destination.size() < payload.size()) {
+        throw std::invalid_argument("Destination buffer is smaller than the cached payload");
+    }
+    std::copy(payload.begin(), payload.end(), destination.begin());
+    state.entries.splice(state.entries.begin(), state.entries, found->second);
+    state.record_lookup(true);
+    add_counter(state.counters.bytes_read, payload.size());
+    return payload.size();
 }
 
 bool HostStore::contains(const BlockKey& key) const noexcept {

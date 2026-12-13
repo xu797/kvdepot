@@ -37,7 +37,7 @@ export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm${PYTHONPATH:+:$PYTHO
 
 每个请求使用固定 53 token prompt、FP16、`max_tokens=1` 和贪心采样。每个样本前的准备工作不计入请求 wall time；样本本身只计 `llm.generate` 的 Python wall time。结果包含最小值、中位数、P90、最大值和均值。vLLM 0.35.0 的 `RequestOutput.metrics` 在当前离线 API 中可能为空，因此 `vllm_ttft_metrics` 为空时是正常现象；`one_token_request_wall_time` 是实际可比较的端到端单请求时间。
 
-connector 还报告自己的 `connector_load_wall_ms`，它覆盖 host 查找、Python bytes、CPU tensor 和同步 H2D 等恢复路径。这个时间是请求时间的一部分，不能再与 wall time 相加。`host_restored_bytes` 和 `gpu_cached_tokens` 用来确认样本真的走了预期缓存层。
+connector 还报告 `load_prepare_enqueue_wall_ms`，它覆盖 HostStore 查找、CPU staging 和提交异步 H2D 操作；实际 GPU 拷贝与等待发生在 layer event 上，不计入这个 CPU wall 字段。这个准备时间是请求时间的一部分，不能再与 wall time 相加。`host_restored_bytes` 和 `gpu_cached_tokens` 用来确认样本真的走了预期缓存层。
 
 首次填充缓存的请求单独报告在 `population` 中，包含保存字节、请求 wall time 和 connector `wait_for_save` 累计时间。它与后续命中样本分开，因为填充请求需要完整计算 prompt 并执行 D2H 保存。
 
@@ -65,7 +65,7 @@ connector 还报告自己的 `connector_load_wall_ms`，它覆盖 host 查找、
 
 当前四档都没有得到延迟收益，Host 命中随恢复字节数增长而明显变慢。GPU 命中也没有低于冷算，说明这组 `enforce_eager=True`、单请求、单 token 输出的实验还混入了 vLLM prefix-cache 调度和请求管理开销，不能只用它判断 GPU kernel 本身是否更快。结论是：当前同步 Python/CPU bytes 路径尚未达到可用于加速的状态，下一步应先做内部阶段计时和传输优化。
 
-随后加入了 C++ buffer 接口和复用 pinned host staging。以 512 token prompt 的 5 次测量为例，冷算中位数为 15.29 ms，Host 命中为 51.37 ms；优化前同一组历史结果约为 17.28 ms 和 55.49 ms。connector 内部恢复累计时间从约 131 ms 降到 108 ms（每次约 26 ms 降到 22 ms），但 Host 命中仍明显慢于重计算。这个优化降低了搬运成本，却没有改变当前实现的结论：继续工作重点应是异步传输、批量调度和减少 Python 侧参与。
+随后加入了 C++ buffer 接口和复用 pinned host staging。以 512 token prompt 的 5 次测量为例，冷算中位数为 15.29 ms，Host 命中为 51.37 ms；优化前同一组历史结果约为 17.28 ms 和 55.49 ms。connector 内部恢复累计时间从约 131 ms 降到 108 ms（每次约 26 ms 降到 22 ms）。再加入低优先级 CUDA stream 和按 layer event 等待后，冷算中位数为 15.30 ms，Host 命中为 51.58 ms，GPU+Host 为 50.73 ms；本组没有进一步降低端到端延迟。之后增加了批量 C++ buffer 接口，将每个 prefill 的 HostStore 查找和拷贝合并为一次 Python/C++ 调用，并直接写入 pinned staging。这个改动尚未在 GPU 环境重新测量，不能据此声称端到端延迟改善；当前执行环境没有可用的 NVIDIA 驱动。后续需要在 RTX 3090 上先复跑正确性和基准，再判断它是否降低恢复准备时间。
 
 ## 下一轮实验
 

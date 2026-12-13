@@ -62,6 +62,8 @@ class KvDepotConnector(KVConnectorBase_V1):
         self.pending_loads = {}
         self.gpu_caches = {}
         self.pinned_staging = None
+        self.load_stream = None
+        self.load_events = {}
         self.cache = None
         self.saved_bytes = 0
         self.restored_bytes = 0
@@ -221,6 +223,7 @@ class KvDepotConnector(KVConnectorBase_V1):
             self.gpu_prefix_tokens = 0
             self.load_wall_ns = 0
             self.save_wall_ns = 0
+            self.load_events.clear()
         self.inventory.clear()
         self.pending_loads.clear()
         return True
@@ -241,6 +244,9 @@ class KvDepotConnector(KVConnectorBase_V1):
         if len({t.device for t in kv_caches.values()}) != 1:
             raise ValueError("All KV layers must be on one device")
         self.gpu_caches = kv_caches
+        device = next(iter(kv_caches.values())).device
+        low_priority, _ = torch.cuda.Stream.priority_range()
+        self.load_stream = torch.cuda.Stream(device=device, priority=low_priority)
 
     def _blocks(self, prefill, start_token, token_count):
         keys = self.cache.keys(prefill.tokens[:token_count])
@@ -273,41 +279,52 @@ class KvDepotConnector(KVConnectorBase_V1):
                                * self.cache.config.head_dim * self.block_size * 2)
                 num_blocks = prefill.load_tokens // self.block_size
                 staging = self._staging_buffer(num_blocks * block_bytes)
-                transfers = []
-                offset = 0
-                for _, block_id, keys in self._blocks(prefill, prefill.local_tokens,
-                                                       external_end):
-                    payloads = self.cache.read_block(keys)
-                    for name, payload in zip(self.layer_names, payloads):
-                        target = self.gpu_caches[name][block_id]
-                        if len(payload) != target.numel() * target.element_size():
-                            raise RuntimeError("Cached KV payload has the wrong byte size")
-                        payload_bytes = target.numel() * target.element_size()
-                        source = torch.frombuffer(payload, dtype=torch.uint8)
-                        staging[offset:offset + payload_bytes].copy_(source)
-                        transfers.append((target, offset, payload_bytes, payload))
-                        offset += payload_bytes
-                        if self.verify_restores:
-                            # Poison only allocated destination blocks, proving that
-                            # correctness does not depend on leftover GPU contents.
-                            target.fill_(float("nan"))
-                        self.restored_bytes += len(payload)
-                for target, start, payload_bytes, _ in transfers:
-                    source = staging[start:start + payload_bytes].view(torch.float16)
-                    target.copy_(source.reshape(target.shape), non_blocking=True)
-                if transfers:
-                    torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
+                blocks = list(self._blocks(prefill, prefill.local_tokens, external_end))
+                layer_bytes = (2 * self.cache.config.num_kv_heads
+                               * self.cache.config.head_dim * self.block_size * 2)
+                restore_keys = []
+                destinations = []
+                for block_offset, (_, _, block_keys) in enumerate(blocks):
+                    for layer_index, key in enumerate(block_keys):
+                        start = (layer_index * num_blocks + block_offset) * layer_bytes
+                        destinations.append(staging[start:start + layer_bytes].numpy())
+                        restore_keys.append(key)
+
+                copied = self.cache.copy_many_to(restore_keys, destinations)
+                self.restored_bytes += sum(copied)
+
+                self.load_events = {}
+                with torch.cuda.stream(self.load_stream):
+                    for layer_index, name in enumerate(self.layer_names):
+                        for block_offset, (_, block_id, _) in enumerate(blocks):
+                            target = self.gpu_caches[name][block_id]
+                            start = (layer_index * num_blocks + block_offset) * layer_bytes
+                            if self.verify_restores:
+                                target.fill_(float("nan"))
+                            source = staging[start:start + layer_bytes].view(torch.float16)
+                            target.copy_(source.reshape(target.shape), non_blocking=True)
+                        event = torch.cuda.Event()
+                        event.record(self.load_stream)
+                        self.load_events[name] = event
+
                 if self.verify_restores:
-                    for target, _, payload_bytes, payload in transfers:
-                        actual = target.cpu().contiguous().numpy().tobytes()
-                        if actual != bytes(payload):
-                            raise RuntimeError("Restored KV bytes differ from HostStore")
-                        self.verified_bytes += payload_bytes
+                    self.load_stream.synchronize()
+                    for layer_index, name in enumerate(self.layer_names):
+                        for block_offset, (_, block_id, _) in enumerate(blocks):
+                            start = (layer_index * num_blocks + block_offset) * layer_bytes
+                            expected = bytes(staging[start:start + layer_bytes])
+                            actual = self.gpu_caches[name][block_id].cpu().contiguous().numpy().tobytes()
+                            if actual != expected:
+                                raise RuntimeError("Restored KV bytes differ from HostStore")
+                            self.verified_bytes += layer_bytes
         finally:
             self.load_wall_ns += time.perf_counter_ns() - started_ns
 
     def wait_for_layer_load(self, layer_name):
-        pass  # start_load_kv completes every restore before forward.
+        event = self.load_events.get(layer_name)
+        if event is not None:
+            device = self.gpu_caches[layer_name].device
+            torch.cuda.current_stream(device).wait_event(event)
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
         pass  # Save complete blocks after forward, using registered tensor views.
@@ -346,6 +363,7 @@ class KvDepotConnector(KVConnectorBase_V1):
                             transfers.append((index, keys, offset, payload_bytes))
                             offset += payload_bytes
                     torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
+                    self.load_events.clear()
                     for block_start in range(0, len(transfers), len(self.layer_names)):
                         layer_transfers = transfers[block_start:block_start + len(self.layer_names)]
                         index, keys, _, _ = layer_transfers[0]

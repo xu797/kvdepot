@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 
 #include "kvdepot/types.hpp"
 
@@ -57,6 +58,12 @@ class HostStore {
     // Returns an independent copy, refreshing LRU only after a successful copy.
     // A miss returns nullopt. Allocation failure preserves all store state.
     [[nodiscard]] std::optional<ByteBuffer> get(const BlockKey& key);
+
+    // Copies a hit directly into caller-owned writable storage. The destination
+    // must be large enough; a miss returns zero. A successful copy refreshes LRU
+    // and increments bytes_read without allocating a temporary payload.
+    [[nodiscard]] std::size_t copy_to(const BlockKey& key,
+                                      std::span<std::byte> destination);
 
     // Records a lookup but does not refresh LRU order or allocate payloads.
     [[nodiscard]] bool contains(const BlockKey& key) const noexcept;

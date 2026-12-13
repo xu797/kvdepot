@@ -116,6 +116,67 @@ PYBIND11_MODULE(_kvdepot, module) {
             }
             return py::cast(std::make_unique<OwnedPayload>(std::move(*payload)));
         })
+        .def("copy_to_buffer", [](HostStore& store, const BlockKey& key, py::buffer output) {
+            py::buffer_info info = output.request();
+            if (info.readonly) {
+                throw std::invalid_argument("Destination buffer must be writable");
+            }
+            if (info.ndim == 0) {
+                throw std::invalid_argument("Destination buffer must be C-contiguous");
+            }
+            py::ssize_t expected_stride = info.itemsize;
+            for (py::ssize_t dimension = info.ndim; dimension-- > 0;) {
+                if (info.shape[static_cast<std::size_t>(dimension)] > 1 &&
+                    info.strides[static_cast<std::size_t>(dimension)] != expected_stride) {
+                    throw std::invalid_argument("Destination buffer must be C-contiguous");
+                }
+                expected_stride *= info.shape[static_cast<std::size_t>(dimension)];
+            }
+            const auto byte_count = static_cast<std::size_t>(info.size) *
+                                   static_cast<std::size_t>(info.itemsize);
+            return store.copy_to(
+                key, std::span<std::byte>(static_cast<std::byte*>(info.ptr), byte_count));
+        })
+        .def("copy_many_to_buffers", [](HostStore& store,
+                                        const std::vector<BlockKey>& keys,
+                                        const py::sequence& outputs) {
+            if (keys.size() != static_cast<std::size_t>(py::len(outputs))) {
+                throw std::invalid_argument("Destination count must match key count");
+            }
+
+            std::vector<py::buffer_info> buffers;
+            buffers.reserve(keys.size());
+            for (const auto& output : outputs) {
+                auto info = py::reinterpret_borrow<py::buffer>(output).request();
+                if (info.readonly) {
+                    throw std::invalid_argument("Destination buffer must be writable");
+                }
+                if (info.ndim == 0) {
+                    throw std::invalid_argument("Destination buffer must be C-contiguous");
+                }
+                py::ssize_t expected_stride = info.itemsize;
+                for (py::ssize_t dimension = info.ndim; dimension-- > 0;) {
+                    if (info.shape[static_cast<std::size_t>(dimension)] > 1 &&
+                        info.strides[static_cast<std::size_t>(dimension)] != expected_stride) {
+                        throw std::invalid_argument("Destination buffer must be C-contiguous");
+                    }
+                    expected_stride *= info.shape[static_cast<std::size_t>(dimension)];
+                }
+                buffers.push_back(std::move(info));
+            }
+
+            std::vector<std::size_t> copied;
+            copied.reserve(keys.size());
+            for (std::size_t index = 0; index < keys.size(); ++index) {
+                const auto& info = buffers[index];
+                const auto byte_count = static_cast<std::size_t>(info.size) *
+                                        static_cast<std::size_t>(info.itemsize);
+                copied.push_back(store.copy_to(
+                    keys[index], std::span<std::byte>(
+                                     static_cast<std::byte*>(info.ptr), byte_count)));
+            }
+            return copied;
+        })
         .def("contains", &HostStore::contains)
         .def("erase", &HostStore::erase)
         .def("clear", &HostStore::clear)

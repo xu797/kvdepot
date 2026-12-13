@@ -35,11 +35,24 @@ class BlockCache:
         }
         return tuple(self._candidates)
 
-    def read_block(self, keys: list[native.BlockKey]) -> list[native.OwnedPayload]:
-        payloads = [self.store.get_view(key) for key in keys]
-        if any(payload is None for payload in payloads):
+    def copy_many_to(self, keys: list[native.BlockKey], destination: list[object]) -> list[int]:
+        if len(keys) != len(destination):
+            raise ValueError("Destination count must match key count")
+        copied = self.store.copy_many_to_buffers(
+            keys, [output.numpy() for output in destination]
+        )
+        if any(size == 0 for size in copied):
             # Scheduling has already skipped prefill. Continuing would use
             # uninitialized KV, so fail the step instead of pretending a miss.
+            raise RuntimeError("Advertised KV block is no longer resident")
+        if any(size != output.nbytes for size, output in zip(copied, destination)):
+            raise RuntimeError("Cached KV payload has the wrong byte size")
+        return copied
+
+    def read_block(self, keys: list[native.BlockKey]) -> list[native.OwnedPayload]:
+        """Return owned snapshots for diagnostics and compatibility tests."""
+        payloads = [self.store.get_view(key) for key in keys]
+        if any(payload is None for payload in payloads):
             raise RuntimeError("Advertised KV block is no longer resident")
         return payloads
 

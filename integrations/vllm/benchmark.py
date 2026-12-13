@@ -151,7 +151,7 @@ def run_connector(model, repeats, target_tokens):
             "samples_ms": samples,
             "gpu_cached_tokens": gpu_tokens,
             "host_restored_bytes": host_bytes,
-            "connector_load_wall_ms": load_ns / 1_000_000.0,
+            "load_prepare_enqueue_wall_ms": load_ns / 1_000_000.0,
         })
 
     collect("gpu_hit", lambda: None, cacheable_tokens * repeats, 0)

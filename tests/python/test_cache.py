@@ -75,6 +75,33 @@ def test_buffer_put_copies_input_and_view_owns_snapshot():
     assert bytes(memoryview(snapshot)) == b"\x00\xff\x80\x01"
 
 
+def test_copy_to_buffer_avoids_snapshot_allocation():
+    key = native.make_block_keys(config(), [1, 2])[0]
+    store = native.HostStore(16)
+    assert store.put(key, b"\x00\xff\x80\x01") == native.PutStatus.inserted
+    destination = bytearray(4)
+    assert store.copy_to_buffer(key, destination) == 4
+    assert bytes(destination) == b"\x00\xff\x80\x01"
+    assert store.copy_to_buffer(native.make_block_keys(config(), [9, 10])[0], destination) == 0
+    with pytest.raises(ValueError, match="smaller"):
+        store.copy_to_buffer(key, bytearray(3))
+
+
+def test_copy_many_to_buffers_copies_multiple_payloads():
+    keys = native.make_block_keys(config(), [1, 2, 3, 4])
+    store = native.HostStore(16)
+    assert store.put(keys[0], b"aaaa") == native.PutStatus.inserted
+    assert store.put(keys[1], b"bbbb") == native.PutStatus.inserted
+
+    destinations = [bytearray(4), bytearray(4)]
+    assert store.copy_many_to_buffers(keys[:2], destinations) == [4, 4]
+    assert destinations == [bytearray(b"aaaa"), bytearray(b"bbbb")]
+
+    assert store.copy_many_to_buffers([keys[0], keys[2]], destinations) == [4, 0]
+    with pytest.raises(ValueError, match="count"):
+        store.copy_many_to_buffers(keys[:1], destinations)
+
+
 def test_prefix_identity_and_last_token_recomputation():
     cache = BlockCache(config())
     tokens = [1, 2, 3, 4]
