@@ -398,28 +398,33 @@ class KvDepotConnector(KVConnectorBase_V1):
                 for batch_start in range(0, len(blocks), blocks_per_batch):
                     batch = blocks[batch_start:batch_start + blocks_per_batch]
                     staging = self._staging_buffer(len(batch) * block_bytes)
-                    transfers = []
-                    offset = 0
-                    for index, block_id, keys in batch:
-                        for name in self.layer_names:
+                    payload_offsets = {}
+                    layer_bytes = None
+                    for layer_index, name in enumerate(self.layer_names):
+                        for block_offset, (index, block_id, keys) in enumerate(batch):
                             source = self.gpu_caches[name][block_id]
                             payload_bytes = source.numel() * source.element_size()
+                            if layer_bytes is None:
+                                layer_bytes = payload_bytes
+                            elif layer_bytes != payload_bytes:
+                                raise RuntimeError("KV layers have different payload sizes")
+                            offset = (layer_index * len(batch) + block_offset) * payload_bytes
                             target = staging[offset:offset + payload_bytes].view(torch.float16)
                             target.copy_(source.reshape(-1), non_blocking=True)
-                            transfers.append((index, keys, offset, payload_bytes))
-                            offset += payload_bytes
+                            payload_offsets.setdefault(index, [None] * len(keys))[
+                                layer_index
+                            ] = offset
                     torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
                     self.load_events.clear()
-                    for block_start in range(0, len(transfers), len(self.layer_names)):
-                        layer_transfers = transfers[block_start:block_start + len(self.layer_names)]
-                        index, keys, _, _ = layer_transfers[0]
-                        payloads = [
-                            staging[start:start + payload_bytes].numpy()
-                            for _, _, start, payload_bytes in layer_transfers
-                        ]
-                        end = (index + 1) * self.block_size
-                        self.cache.put_block(prefill.tokens[:end], keys, payloads)
-                        self.saved_bytes += sum(int(payload.nbytes) for payload in payloads)
+                    prefixes = [prefill.tokens[:(index + 1) * self.block_size]
+                                for index, _, _ in batch]
+                    keys = [key for _, _, block_keys in batch for key in block_keys]
+                    offsets = [payload_offsets[index][layer_index]
+                               for index, _, block_keys in batch
+                               for layer_index, _ in enumerate(block_keys)]
+                    self.cache.put_many(prefixes, keys, staging, offsets,
+                                        layer_bytes, len(self.layer_names))
+                    self.saved_bytes += len(keys) * layer_bytes
         finally:
             self.save_wall_ns += time.perf_counter_ns() - started_ns
 

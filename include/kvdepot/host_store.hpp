@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "kvdepot/types.hpp"
 
@@ -54,6 +55,15 @@ class HostStore {
     // Rejection preserves entries/LRU; allocation failure preserves all store state.
     // Caller arguments passed with std::move may be consumed even on rejection.
     [[nodiscard]] PutStatus put(BlockKey key, ByteBuffer payload);
+
+    // Stores several payload views in one owned byte slab. Keys keep separate
+    // index entries and byte accounting, but form one eviction group: erasing
+    // or evicting any member removes the whole group and releases the slab.
+    // Replacing one member with put() is rejected; erase the group first.
+    [[nodiscard]] std::vector<PutStatus> put_many(
+        std::vector<BlockKey> keys, std::span<const std::byte> slab,
+        std::span<const std::size_t> offsets, std::size_t payload_bytes,
+        std::size_t group_entries);
 
     // Returns an independent copy, refreshing LRU only after a successful copy.
     // A miss returns nullopt. Allocation failure preserves all store state.

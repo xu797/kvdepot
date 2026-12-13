@@ -116,6 +116,8 @@ CPU CI 通过 `uv sync --locked --only-group bindings` 只安装绑定测试依�
 
 vLLM 0.35.0 的每层逻辑 view 是 `[B, H, N, 2D]`。实测物理布局为 `LBNHC`，shape `[38656, 2, 16, 128]`，stride `[4096, 128, 256, 1]`，不能把每个逻辑 view 误当成连续内存。保存通过 `tensor[block_id].cpu().contiguous()` 规范化为逻辑 `[H,N,2D]`，放入可复用的 pinned staging，再以 NumPy buffer 交给 C++。恢复时 C++ 批量接口直接将所有 block/layer payload 写入一个 pinned staging 的 NumPy 视图，避免创建每个 payload 的临时 Python bytes 或 C++ 快照，并将 Python/C++ 调用次数从每层每块一次降到每个 prefill 一次；之后按 layer 检测相邻 GPU block ID，将连续 block 合并为单次 H2D 拷贝，再写入原 stride 的 GPU view。层名排序在一次引擎生命周期内固定，并纳入模型命名空间。
 
+HostStore 保存时为每个 block 分配一个连续 backing slab，包含该 block 的全部 layer；索引为各 layer payload 保存偏移，容量仍按 payload 字节计。同一 block 的 layer 作为一个 eviction group，删除或淘汰该 block 时一起释放。RTX 3090 对照测量显示这种布局降低了 population 保存时间，但没有降低 Host 命中读取时间；具体指标见[性能优化分析报告](vllm-performance-report.md)。
+
 CUDA 搬运由当前 PyTorch runtime 执行，保存方向在 forward 后按批次复制并显式同步；恢复方向使用低优先级 CUDA stream，并为每个 layer 记录 event，attention 进入该 layer 前通过 `wait_for_layer_load` 等待。这样第一版无需把阶段 4 的 CUDA 12.8 `CudaTransfer` 与 PyTorch CUDA 13.0 runtime 混合链接。传输仍受单请求调度限制，尚未证明能与真实 forward 有效重叠；扩大并发前需要重新设计 staging 生命周期和调度预留。
 
 connector 的 `capacity_bytes` 必须是正整数，因为 key 配置要求有效的正容量；底层独立 `HostStore` 仍允许零容量。容量只限制 C++ 常驻 payload，不包括 key、scheduler 清单、Python 对象和临时传输副本。一个完整 block 的全部层超过容量时跳过保存。C++ 仍按单层 key 执行 LRU，可能留下缺层 block；这些残留占用容量，但不会被报告为可复用。统计中的 lookup 包含可用性核对，不能直接等同于用户请求数。

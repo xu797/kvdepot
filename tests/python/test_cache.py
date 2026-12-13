@@ -112,6 +112,42 @@ def test_copy_many_to_buffer_uses_one_contiguous_destination():
     assert destination == bytearray(b"aaaabbbb")
 
 
+def test_put_many_owns_shared_slab_and_preserves_lru_accounting():
+    keys = native.make_block_keys(config(), [1, 2, 3, 4])
+    store = native.HostStore(8)
+    slab = bytearray(b"aaaabbbb")
+    statuses = store.put_many(keys[:2], slab, [0, 4], 4, 2)
+    assert statuses == [native.PutStatus.inserted] * 2
+    slab[:] = b"x" * len(slab)
+
+    destination = bytearray(8)
+    assert store.copy_many_to_buffer(keys[:2], destination, 4) == [4, 4]
+    assert destination == bytearray(b"aaaabbbb")
+    assert store.bytes_used == 8
+
+    assert store.get(keys[0]) == b"aaaa"
+    with pytest.raises(ValueError, match="shared group"):
+        store.put(keys[0], b"xxxx")
+    assert store.bytes_used == 8
+    assert store.erase(keys[0])
+    assert store.bytes_used == 0
+
+    store.put_many(keys[:2], bytearray(b"aaaabbbb"), [0, 4], 4, 2)
+    store.put(keys[2], b"cccc")
+    # A shared slab is evicted as one storage group so no entry keeps a
+    # partially retained backing allocation alive.
+    assert store.get(keys[0]) is None
+    assert store.get(keys[1]) is None
+    assert store.stats()["evictions"] == 2
+
+
+def test_put_many_rejects_invalid_slab_views():
+    keys = native.make_block_keys(config(), [1, 2, 3, 4])
+    store = native.HostStore(16)
+    with pytest.raises(ValueError, match="exceed"):
+        store.put_many(keys[:2], bytearray(7), [0, 4], 4, 2)
+
+
 def test_prefix_identity_and_last_token_recomputation():
     cache = BlockCache(config())
     tokens = [1, 2, 3, 4]

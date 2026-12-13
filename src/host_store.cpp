@@ -4,8 +4,10 @@
 #include <iterator>
 #include <limits>
 #include <list>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace kvdepot {
@@ -21,7 +23,15 @@ void add_counter(std::uint64_t& counter, std::uint64_t amount = 1) noexcept {
 struct HostStore::Impl {
     struct Entry {
         BlockKey key;
-        ByteBuffer payload;
+        std::shared_ptr<const ByteBuffer> storage;
+        std::shared_ptr<const std::size_t> group;
+        const std::byte* payload_data = nullptr;
+        std::size_t offset = 0;
+        std::size_t size = 0;
+
+        [[nodiscard]] const std::byte* data() const noexcept {
+            return payload_data + offset;
+        }
     };
     using EntryList = std::list<Entry>;
 
@@ -37,12 +47,19 @@ struct HostStore::Impl {
     void evict_until_fits(std::size_t incoming_bytes) noexcept {
         while (bytes_used > capacity_bytes - incoming_bytes) {
             const auto oldest = std::prev(entries.end());
-            const auto removed_bytes = oldest->payload.size();
-            index.erase(oldest->key);
-            entries.erase(oldest);
-            bytes_used -= removed_bytes;
-            add_counter(counters.evictions);
-            add_counter(counters.bytes_evicted, removed_bytes);
+            const auto group = oldest->group;
+            for (auto entry = entries.begin(); entry != entries.end();) {
+                if (entry->group != group) {
+                    ++entry;
+                    continue;
+                }
+                const auto removed_bytes = entry->size;
+                index.erase(entry->key);
+                entry = entries.erase(entry);
+                bytes_used -= removed_bytes;
+                add_counter(counters.evictions);
+                add_counter(counters.bytes_evicted, removed_bytes);
+            }
         }
     }
 
@@ -74,18 +91,31 @@ PutStatus HostStore::put(BlockKey key, ByteBuffer payload) {
     }
 
     const auto incoming_bytes = payload.size();
+    auto storage = std::make_shared<const ByteBuffer>(std::move(payload));
+    auto group = std::make_shared<const std::size_t>(1);
     const auto existing = state.index.find(key);
     const bool replaced = existing != state.index.end();
     if (replaced) {
+        if (*existing->second->group > 1) {
+            throw std::invalid_argument(
+                "Cannot replace one payload in a shared group; erase the group first");
+        }
         // All potentially throwing work (argument copies) already completed.
         const auto entry = existing->second;
-        state.bytes_used -= entry->payload.size();
-        entry->payload.swap(payload);
+        state.bytes_used -= entry->size;
+        entry->storage = std::move(storage);
+        entry->group = std::move(group);
+        entry->payload_data = entry->storage->data();
+        entry->offset = 0;
+        entry->size = incoming_bytes;
         state.entries.splice(state.entries.begin(), state.entries, entry);
     } else {
         // Allocate both nodes before evicting. Roll back the list node if the
         // index allocation fails, leaving payloads, LRU and counters untouched.
-        state.entries.push_front(Impl::Entry{std::move(key), std::move(payload)});
+        const auto* payload_data = storage->data();
+        state.entries.push_front(Impl::Entry{std::move(key), std::move(storage),
+                                              std::move(group), payload_data, 0,
+                                              incoming_bytes});
         try {
             state.index.emplace(state.entries.front().key, state.entries.begin());
         } catch (...) {
@@ -101,6 +131,108 @@ PutStatus HostStore::put(BlockKey key, ByteBuffer payload) {
     return replaced ? PutStatus::replaced : PutStatus::inserted;
 }
 
+std::vector<PutStatus> HostStore::put_many(
+    std::vector<BlockKey> keys, std::span<const std::byte> slab,
+    std::span<const std::size_t> offsets, std::size_t payload_bytes,
+    std::size_t group_entries) {
+    if (keys.size() != offsets.size()) {
+        throw std::invalid_argument("Key and offset counts must match");
+    }
+    if (keys.empty()) {
+        return {};
+    }
+    if (payload_bytes == 0 || group_entries == 0 || keys.size() % group_entries != 0 ||
+        payload_bytes > impl_->capacity_bytes ||
+        keys.size() > impl_->capacity_bytes / payload_bytes) {
+        auto& counters = impl_->counters;
+        add_counter(counters.rejections, keys.size());
+        return std::vector<PutStatus>(
+            keys.size(), payload_bytes == 0 ? PutStatus::rejected_empty_payload
+                                            : PutStatus::rejected_too_large);
+    }
+    if (payload_bytes > slab.size() ||
+        payload_bytes > std::numeric_limits<std::size_t>::max() / keys.size() ||
+        slab.size() != payload_bytes * keys.size()) {
+        throw std::invalid_argument("Payload views exceed the backing slab");
+    }
+    std::vector<bool> occupied(keys.size(), false);
+    for (std::size_t index = 0; index < offsets.size(); ++index) {
+        if (offsets[index] % payload_bytes != 0 ||
+            offsets[index] / payload_bytes >= keys.size() ||
+            occupied[offsets[index] / payload_bytes]) {
+            throw std::invalid_argument("Payload views exceed the backing slab");
+        }
+        occupied[offsets[index] / payload_bytes] = true;
+    }
+    std::unordered_set<BlockKey, BlockKeyHash> unique_keys;
+    unique_keys.reserve(keys.size());
+    for (const auto& key : keys) {
+        if (!key.is_valid()) {
+            throw std::invalid_argument("Batch contains an invalid key");
+        }
+        if (!unique_keys.insert(key).second) {
+            throw std::invalid_argument("Batch contains a duplicate key");
+        }
+    }
+
+    auto& state = *impl_;
+    const auto total_bytes = payload_bytes * keys.size();
+    for (const auto& key : keys) {
+        if (state.index.find(key) != state.index.end()) {
+            throw std::invalid_argument("Batch keys must not already exist in HostStore");
+        }
+    }
+    std::vector<PutStatus> statuses(keys.size(), PutStatus::inserted);
+    std::vector<std::shared_ptr<const std::size_t>> groups;
+    std::vector<std::shared_ptr<const ByteBuffer>> storages;
+    groups.reserve(keys.size() / group_entries);
+    storages.reserve(keys.size() / group_entries);
+    for (std::size_t index = 0; index < keys.size() / group_entries; ++index) {
+        groups.push_back(std::make_shared<const std::size_t>(group_entries));
+        ByteBuffer group_storage(group_entries * payload_bytes);
+        for (std::size_t member = 0; member < group_entries; ++member) {
+            const auto key_index = index * group_entries + member;
+            std::memcpy(group_storage.data() + member * payload_bytes,
+                        slab.data() + offsets[key_index], payload_bytes);
+        }
+        storages.push_back(
+            std::make_shared<const ByteBuffer>(std::move(group_storage)));
+    }
+    std::size_t inserted = 0;
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+        bool entry_added = false;
+        try {
+            state.entries.push_front(Impl::Entry{
+                std::move(keys[index]), storages[index / group_entries],
+                groups[index / group_entries], storages[index / group_entries]->data(),
+                (index % group_entries) * payload_bytes, payload_bytes});
+            entry_added = true;
+            const auto [_, was_inserted] =
+                state.index.emplace(state.entries.front().key, state.entries.begin());
+            if (!was_inserted) {
+                throw std::invalid_argument("Batch key already exists in HostStore");
+            }
+        } catch (...) {
+            if (entry_added) {
+                state.entries.pop_front();
+            }
+            while (inserted > 0) {
+                --inserted;
+                state.index.erase(state.entries.front().key);
+                state.entries.pop_front();
+            }
+            throw;
+        }
+        ++inserted;
+    }
+
+    state.evict_until_fits(total_bytes);
+    state.bytes_used += total_bytes;
+    add_counter(state.counters.inserts, keys.size());
+    add_counter(state.counters.bytes_written, total_bytes);
+    return statuses;
+}
+
 std::optional<ByteBuffer> HostStore::get(const BlockKey& key) {
     auto& state = *impl_;
     const auto found = state.index.find(key);
@@ -109,10 +241,11 @@ std::optional<ByteBuffer> HostStore::get(const BlockKey& key) {
         return std::nullopt;
     }
 
-    ByteBuffer result = found->second->payload;
+    const auto& entry = *found->second;
+    ByteBuffer result(entry.data(), entry.data() + entry.size);
     state.entries.splice(state.entries.begin(), state.entries, found->second);
     state.record_lookup(true);
-    add_counter(state.counters.bytes_read, result.size());
+    add_counter(state.counters.bytes_read, entry.size);
     return result;
 }
 
@@ -125,15 +258,15 @@ std::size_t HostStore::copy_to(const BlockKey& key,
         return 0;
     }
 
-    const auto& payload = found->second->payload;
-    if (destination.size() < payload.size()) {
+    const auto& entry = *found->second;
+    if (destination.size() < entry.size) {
         throw std::invalid_argument("Destination buffer is smaller than the cached payload");
     }
-    std::memcpy(destination.data(), payload.data(), payload.size());
+    std::memcpy(destination.data(), entry.data(), entry.size);
     state.entries.splice(state.entries.begin(), state.entries, found->second);
     state.record_lookup(true);
-    add_counter(state.counters.bytes_read, payload.size());
-    return payload.size();
+    add_counter(state.counters.bytes_read, entry.size);
+    return entry.size;
 }
 
 bool HostStore::contains(const BlockKey& key) const noexcept {
@@ -149,9 +282,16 @@ bool HostStore::erase(const BlockKey& key) noexcept {
         return false;
     }
 
-    state.bytes_used -= found->second->payload.size();
-    state.entries.erase(found->second);
-    state.index.erase(found);
+    const auto group = found->second->group;
+    for (auto entry = state.entries.begin(); entry != state.entries.end();) {
+        if (entry->group != group) {
+            ++entry;
+            continue;
+        }
+        state.bytes_used -= entry->size;
+        state.index.erase(entry->key);
+        entry = state.entries.erase(entry);
+    }
     return true;
 }
 

@@ -102,6 +102,27 @@ PYBIND11_MODULE(_kvdepot, module) {
             std::memcpy(payload.data(), info.ptr, byte_count);
             return store.put(key, std::move(payload));
         })
+        .def("put_many", [](HostStore& store, const std::vector<BlockKey>& keys,
+                            py::buffer input, const std::vector<std::size_t>& offsets,
+                            std::size_t payload_bytes, std::size_t group_entries) {
+            py::buffer_info info = input.request();
+            if (info.readonly || info.ndim == 0) {
+                throw std::invalid_argument("Payload slab must be a writable C-contiguous buffer");
+            }
+            py::ssize_t expected_stride = info.itemsize;
+            for (py::ssize_t dimension = info.ndim; dimension-- > 0;) {
+                if (info.shape[static_cast<std::size_t>(dimension)] > 1 &&
+                    info.strides[static_cast<std::size_t>(dimension)] != expected_stride) {
+                    throw std::invalid_argument("Payload slab must be C-contiguous");
+                }
+                expected_stride *= info.shape[static_cast<std::size_t>(dimension)];
+            }
+            const auto byte_count = static_cast<std::size_t>(info.size) *
+                                   static_cast<std::size_t>(info.itemsize);
+            const auto* data = static_cast<const std::byte*>(info.ptr);
+            return store.put_many(keys, std::span<const std::byte>(data, byte_count),
+                                  offsets, payload_bytes, group_entries);
+        })
         .def("get",
              [](HostStore& store, const BlockKey& key) -> py::object {
                  auto payload = store.get(key);

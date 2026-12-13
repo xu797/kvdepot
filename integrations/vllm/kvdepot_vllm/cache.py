@@ -28,6 +28,21 @@ class BlockCache:
         self.inventory()  # Bound metadata growth along with payload eviction.
         return True
 
+    def put_many(self, prefixes: list[list[int]], keys: list[native.BlockKey],
+                 staging: object, offsets: list[int], payload_bytes: int,
+                 group_entries: int) -> bool:
+        if len(keys) != len(offsets) or len(keys) != len(prefixes) * self.config.num_layers:
+            raise ValueError("Batch key, offset and prefix counts do not match")
+        slab = staging.numpy() if hasattr(staging, "numpy") else staging
+        statuses = self.store.put_many(keys, slab, offsets, payload_bytes, group_entries)
+        if any(status not in (native.PutStatus.inserted, native.PutStatus.replaced)
+               for status in statuses):
+            raise RuntimeError("HostStore rejected a batched KV payload")
+        for prefix, block_start in zip(prefixes, range(0, len(keys), self.config.num_layers)):
+            self._candidates[tuple(prefix)] = keys[block_start:block_start + self.config.num_layers]
+        self.inventory()
+        return True
+
     def inventory(self) -> tuple[tuple[int, ...], ...]:
         self._candidates = {
             prefix: keys for prefix, keys in self._candidates.items()
