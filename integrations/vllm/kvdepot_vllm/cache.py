@@ -43,11 +43,14 @@ class BlockCache:
         return payloads
 
 
-def matched_tokens(inventory: set[tuple[int, ...]], tokens: list[int], block_size: int) -> int:
-    """Leave at least one prompt token to compute the next-token logits."""
+def matched_tokens(
+    inventory: set[tuple[int, ...]], tokens: list[int], block_size: int,
+    start_token: int = 0,
+) -> int:
+    """Return the host hit length after a block-aligned GPU prefix."""
     end = 0
-    for candidate in range(block_size, len(tokens), block_size):
+    for candidate in range(start_token + block_size, len(tokens), block_size):
         if tuple(tokens[:candidate]) not in inventory:
             break
         end = candidate
-    return end
+    return max(end - start_token, 0)

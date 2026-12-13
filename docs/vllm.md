@@ -1,6 +1,6 @@
 # vLLM 适配与验证
 
-阶段 6 已实现可选 pybind11 绑定和 `KvDepotConnector`，连接 vLLM 0.35.0 与 C++ `HostStore`。本版限定单 GPU、单请求、同步执行的 FP16 Qwen2 场景，已用 Qwen2.5-0.5B-Instruct 验证实际 KV 保存与恢复。`baseline.py` 仍是不带 connector 的环境检查；`validate.py` 才执行缓存集成验证。本版不据正确性测试声称推理加速。
+阶段 6 已实现可选 pybind11 绑定和 `KvDepotConnector`，连接 vLLM 0.35.0 与 C++ `HostStore`。本版限定单 GPU、单请求、同步执行的 FP16 Qwen2 场景，开启 vLLM GPU prefix cache，并让 host connector 只补充 GPU 未命中的后缀。已用 Qwen2.5-0.5B-Instruct 验证 GPU 命中优先、GPU 与 host 组合命中及 GPU 清空后的 host 回退。`baseline.py` 仍是不带 connector 的环境检查；`validate.py` 执行分层缓存集成验证。本版不据正确性测试声称推理加速。
 
 ## 独立环境
 
@@ -45,7 +45,7 @@ PY
 
 脚本使用 FP16、单 GPU、单请求、最大上下文 512、显存利用率配置 0.35 和 eager 模式。显存利用率是 vLLM 的预算配置，不能理解为进程实际占用始终等于显存的 35%。
 
-为固定验证条件，脚本关闭 vLLM 自带的 prefix caching，显式使用 FlashAttention，并设置 `VLLM_USE_FLASHINFER_SAMPLER=0`。本机默认环境曾选中 CUDA 11.8 的 `nvcc`，使 FlashInfer 采样 JIT 因不识别 `--compress-mode=size` 而失败；此基线的贪心生成不需要该采样优化。关闭它不等于所有 vLLM 功能都无需 CUDA 编译器。
+为固定验证条件，脚本关闭 vLLM 自带的 prefix caching，显式使用 FlashAttention，并设置 `VLLM_USE_FLASHINFER_SAMPLER=0`。connector 集成则在 `runtime.py` 中开启 GPU prefix caching。本机默认环境曾选中 CUDA 11.8 的 `nvcc`，使 FlashInfer 采样 JIT 因不识别 `--compress-mode=size` 而失败；此基线的贪心生成不需要该采样优化。关闭它不等于所有 vLLM 功能都无需 CUDA 编译器。
 
 工作进程使用 `spawn`，避免父进程检查 GPU 后再 `fork` 引起 CUDA 重新初始化错误。运行缓存默认写入仓库的 `.cache/vllm-integration/`，结果写入 `build/`；这两个目录都不进入 Git。
 
@@ -60,7 +60,7 @@ PY
 
 这不是性能基准，输出也可能因 24 token 上限而截断。本测试需真实 GPU 和本地模型，独立于 CPU CTest，不加入默认 CPU CI。
 
-本机于 2026-12-12 在上述 RTX 3090 环境完成验证：使用 Qwen2.5-0.5B-Instruct 的 `7ae557604adf67be50417f59c2c2f167def9a775` snapshot，输入 45 个 token，两次各生成 24 个 token，ID 完全一致，进程退出码为 0。原始结果保存在 `build/vllm/baseline.json`。这里只验证执行和重复输出一致性，不评估模型回答的知识正确性。
+本机于 2026-12-12 在上述 RTX 3090 环境完成独立基线验证：使用 Qwen2.5-0.5B-Instruct 的 `7ae557604adf67be50417f59c2c2f167def9a775` snapshot，输入 45 个 token，两次各生成 24 个 token，ID 完全一致，进程退出码为 0。原始结果保存在 `build/vllm/baseline.json`。这里只验证执行和重复输出一致性，不评估模型回答的知识正确性。
 
 ## 构建 C++ Python 绑定
 
@@ -89,9 +89,9 @@ CPU CI 通过 `uv sync --locked --only-group bindings` 只安装绑定测试依�
   --model /absolute/path/to/Qwen2.5-0.5B-Instruct
 ```
 
-该命令串行启动、退出三个独立引擎：无 connector 的对照组、64 MiB host 缓存组、仅能容纳两个完整 KV block 的淘汰组。每个引擎都关闭 GPU prefix caching、chunked prefill 和异步调度，固定 block 为 16 token、FlashAttention、eager、`temperature=0`，每次最多生成 12 个 token。所有模型数据均从本地读取。
+该命令串行启动、退出三个独立引擎：无 connector 的对照组、64 MiB host 缓存组、仅能容纳两个完整 KV block 的淘汰组。connector 引擎开启 GPU prefix caching，但关闭 chunked prefill 和异步调度；固定 block 为 16 token、FlashAttention、eager、`temperature=0`，每次最多生成 12 个 token。所有模型数据均从本地读取。
 
-每组依次执行冷请求、重复请求、共享前缀、整块边界和全未命中请求。脚本逐一比较各组生成的 token ID，并检查真实传输字节、容量上限及淘汰计数。最后输出 `validation: "passed"`。结果位于 `build/vllm/integration/`：
+每组依次执行冷请求、重复请求、部分 GPU 前缀、GPU 加 host 后缀、清空 GPU 后的 host 回退、共享前缀、整块边界和全未命中请求。脚本逐一比较各组生成的 token ID，并检查 GPU 命中 token、host 恢复字节、容量上限及淘汰计数。最后输出 `validation: "passed"`。结果位于 `build/vllm/integration/`：
 
 - `baseline.json`、`connector.json`、`eviction.json`：配置、prompt/output token、逐请求前后计数及 tensor shape/stride。
 - 同名 `.log`：各引擎完整日志，失败时脚本报告对应路径。
@@ -108,9 +108,9 @@ CPU CI 通过 `uv sync --locked --only-group bindings` 只安装绑定测试依�
 3. `integrations/vllm/kvdepot_vllm/connector.py`：scheduler/worker hook 和 tensor 搬运。
 4. `integrations/vllm/validate.py`：独立对照组、实际复用及淘汰验证。
 
-只有 worker 创建 `HostStore` 并拥有 KV payload。scheduler 持有的是 worker 回传的完整可用前缀集合，绝不创建另一份 payload store 来推测命中。worker 在每一步完成保存后，核对候选 block 的所有 layer key 是否仍在 C++ store，剔除被淘汰或缺层的块，再通过 `KVConnectorWorkerMetadata` 回传整个可用集合。
+只有 worker 创建 `HostStore` 并拥有 KV payload。scheduler 先由 vLLM 的 GPU prefix cache 查找本地命中，再把本地命中 token 数传给 connector；scheduler 持有的是 worker 回传的完整可用 host 前缀集合，绝不创建另一份 payload store 来推测命中。connector 只返回 host 前缀超出 GPU 命中的部分。worker 在每一步完成保存后，核对候选 block 的所有 layer key 是否仍在 C++ store，剔除被淘汰或缺层的块，再通过 `KVConnectorWorkerMetadata` 回传整个可用集合。
 
-本版仅同步调度，单步只有一个请求，并且先完成恢复、再执行 forward、最后保存；没有后台写入或淘汰。因此从调度决定到恢复期间，不存在另一请求修改 host 缓存的窗口。若恢复仍发现数据缺失或长度不对，直接使该步失败，不继续使用未初始化 KV。这些约束是正确性前提，不能只把 `max_num_seqs` 改大就用于并发推理。
+本版仅同步调度，单步只有一个请求，并且先完成恢复、再执行 forward、最后保存；没有后台写入或淘汰。因此从调度决定到恢复期间，不存在另一请求修改 host 缓存的窗口。验证脚本使用 `reset_prefix_cache(reset_connector=False)` 清空 GPU 的逻辑 prefix cache，同时保留 HostStore，用来单独验证 host 回退。若恢复仍发现数据缺失或长度不对，直接使该步失败，不继续使用未初始化 KV。这些约束是正确性前提，不能只把 `max_num_seqs` 改大就用于并发推理。
 
 保存对象是 prefill 已完成的整块 prompt KV，不保存 decode 新生成的 token，也不保存不完整尾块。查找从首块开始，遇到缺口立即停止。即便整个 prompt 都命中，也至少留一个 token 计算 logits：48 token、block=16 的整块 prompt 最多复用 32 token；53 token 的 prompt 最多复用 48 token。
 
@@ -136,18 +136,21 @@ config["kv_transfer_config"] = {
 }
 ```
 
-不支持多 GPU、并发 batch、异步调度、chunked prefill、抢占恢复、混合/滑窗 attention、量化 KV、LoRA、推测解码、多模态、prompt embedding、cache salt、prompt logprobs 或请求级 KV 传输参数；遇到相应配置或请求会报错。缓存仅在本引擎 worker 生命周期内存在，不跨进程共享、不落盘。诊断 RPC 扩展仅供验证脚本读取计数，不是服务接口。
+不支持多 GPU、并发 batch、异步调度、chunked prefill、抢占恢复、混合/滑窗 attention、量化 KV、LoRA、推测解码、多模态、prompt embedding、cache salt、prompt logprobs 或请求级 KV 传输参数；遇到相应配置或请求会报错。GPU prefix cache 是 vLLM 管理的第一层，host cache 是 connector 管理的第二层；当前 host cache 仅在本引擎 worker 生命周期内存在，不跨进程共享、不落盘。诊断 RPC 扩展仅供验证脚本读取计数，不是服务接口。
 
 ## 本机集成结果
 
-2026-12-12，RTX 3090、vLLM 0.35.0、PyTorch 2.14.0+cu130、上述本地 Qwen2.5 snapshot：
+2026-12-13，RTX 3090、vLLM 0.35.0、PyTorch 2.14.0+cu130、上述本地 Qwen2.5 snapshot：
 
-| 场景 | prompt token | 复用 token | 保存字节 | 恢复字节 | 与无 connector 输出一致 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 冷请求 | 53 | 0 | 589824 | 0 | 是 |
-| 重复请求 | 53 | 48 | 0 | 589824 | 是 |
-| 共享前缀 | 53 | 32 | 196608 | 393216 | 是 |
-| 整块边界 | 48 | 32 | 0 | 393216 | 是 |
-| 全未命中 | 53 | 0 | 589824 | 0 | 是 |
+| 场景 | prompt token | GPU 命中 | host 补充 | 保存字节 | 恢复字节 | 输出一致 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 冷请求 | 53 | 0 | 0 | 589824 | 0 | 是 |
+| 重复请求 | 53 | 48 | 0 | 0 | 0 | 是 |
+| 部分前缀预热 | 17 | 0 | 16 | 0 | 196608 | 是 |
+| GPU 加 host 后缀 | 53 | 16 | 32 | 0 | 393216 | 是 |
+| 清空 GPU 后 host 回退 | 53 | 0 | 48 | 0 | 589824 | 是 |
+| 共享前缀 | 53 | 0 | 32 | 196608 | 393216 | 是 |
+| 整块边界 | 48 | 32 | 0 | 0 | 0 | 是 |
+| 全未命中 | 53 | 0 | 0 | 589824 | 0 | 是 |
 
-每个 token 的全层 KV 为 `24 × 2 × 2 × 64 × 2 = 12288` 字节。小容量组设为 393216 字节，只能放两个全层 block；上述五次请求都因前缀首块缺失而不恢复，仍与对照输出一致，并记录到 312 次单层 key 淘汰。绑定 CPU 测试覆盖 bytes 所有权、缺层淘汰、容量不足/零容量、前缀身份和整块边界。
+每个 token 的全层 KV 为 `24 × 2 × 2 × 64 × 2 = 12288` 字节。小容量组设为 393216 字节，只能放两个全层 block；host 层发生淘汰时不会恢复不完整前缀，所有输出仍与无 connector 对照一致。整块边界请求有 48 个 prompt token，但只复用前 32 个 GPU token；最后一个完整 block 仍需重新计算，以取得生成下一个 token 所需的 logits。机器可读结果和完整日志保存在 `build/vllm/integration/`。绑定 CPU 测试覆盖 bytes 所有权、缺层淘汰、容量不足/零容量、前缀身份和整块边界。

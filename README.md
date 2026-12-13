@@ -6,7 +6,7 @@ Inspired by LMCache, the project aims to organize KV data into reusable blocks, 
 
 ## Development status
 
-Stage 6: an optional CPU-only Python binding connects the C++ HostStore to vLLM 0.35.0. The adapter supports synchronous, single-request FP16 Qwen2 inference, with worker-to-scheduler availability reporting and real host KV reuse verified on an RTX 3090. The core retains prefix planning, LRU eviction, statistics, CPU benchmarks, sanitizer presets, and the standalone CUDA lifecycle demo. The adapter uses PyTorch for synchronous transfers; it is a correctness-first implementation without inference speedup claims.
+Stage 6: an optional CPU-only Python binding connects the C++ HostStore to vLLM 0.35.0. The adapter supports synchronous, single-request FP16 Qwen2 inference and uses vLLM's GPU prefix cache before restoring a longer suffix from host KV. GPU hit priority, combined GPU and host hits, host-only fallback, and eviction have been verified on an RTX 3090. The core retains prefix planning, LRU eviction, statistics, CPU benchmarks, sanitizer presets, and the standalone CUDA lifecycle demo. The adapter uses PyTorch for synchronous transfers; it is a correctness-first implementation without inference speedup claims.
 
 ## Build and test
 
@@ -92,7 +92,7 @@ export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm${PYTHONPATH:+:$PYTHO
   --model /absolute/path/to/Qwen2.5-0.5B-Instruct
 ```
 
-Validation compares independent baseline, connector, and small-capacity eviction runs, checks exact output token IDs, and verifies restored KV bytes after poisoning destination blocks. Results and logs are in `build/vllm/integration/`. The adapter requires single-GPU eager execution, one active request, full attention, and disabled chunked prefill, asynchronous scheduling, and internal prefix caching. See the [setup, design, and validation guide](docs/vllm.md) for the full supported scope.
+Validation compares independent baseline, connector, and small-capacity eviction runs, checks exact output token IDs, and verifies restored KV bytes after poisoning destination blocks. Results and logs are in `build/vllm/integration/`. The adapter requires single-GPU eager execution, one active request, full attention, and disabled chunked prefill and asynchronous scheduling; vLLM's GPU prefix caching remains enabled and is the first cache tier. See the [setup, design, and validation guide](docs/vllm.md) for the full supported scope.
 
 ## Optional CUDA backend
 

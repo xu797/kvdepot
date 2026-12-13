@@ -24,6 +24,9 @@ def prompts(tokenizer):
     return [
         ("cold", tokens),
         ("repeat", tokens),
+        ("partial_seed", tokens[:17]),
+        ("gpu_plus_host", tokens),
+        ("host_fallback", tokens),
         ("shared", shared),
         ("aligned", tokens[:48]),
         ("miss", miss),
@@ -54,6 +57,9 @@ def run_engine(model, mode, output):
     sampling = SamplingParams(temperature=0, max_tokens=12, seed=0)
     results = []
     for name, tokens in prompts(llm.get_tokenizer()):
+        if name in {"partial_seed", "host_fallback", "shared"}:
+            if not llm.reset_prefix_cache(reset_running_requests=False, reset_connector=False):
+                raise RuntimeError("Could not reset the GPU prefix cache while preserving HostStore")
         before = llm.collective_rpc("kvdepot_snapshot")[0] if mode != "baseline" else None
         request = llm.generate([{"prompt_token_ids": tokens}], sampling, use_tqdm=False)[0]
         after = llm.collective_rpc("kvdepot_snapshot")[0] if mode != "baseline" else None
@@ -75,7 +81,14 @@ def run_engine(model, mode, output):
 def validate_reports(reports):
     baseline = reports["baseline"]["requests"]
     summaries = []
-    expected_tokens = {"cold": 0, "repeat": 48, "shared": 32, "aligned": 32, "miss": 0}
+    expected_gpu_tokens = {
+        "cold": 0, "repeat": 48, "partial_seed": 0, "gpu_plus_host": 16,
+        "host_fallback": 0, "shared": 0, "aligned": 32, "miss": 0,
+    }
+    expected_host_tokens = {
+        "cold": 0, "repeat": 0, "partial_seed": 16, "gpu_plus_host": 32,
+        "host_fallback": 48, "shared": 32, "aligned": 0, "miss": 0,
+    }
     for mode in ("connector", "eviction"):
         for reference, actual in zip(baseline, reports[mode]["requests"], strict=True):
             if (reference["prompt_token_ids"] != actual["prompt_token_ids"]
@@ -88,8 +101,11 @@ def validate_reports(reports):
             # Logical per-layer [B,H,N,2D] FP16 layout.
             bytes_per_token = sum(layer["shape"][1] * layer["shape"][3] * 2
                                   for layer in after["layout"].values())
-            expected = expected_tokens[actual["name"]] if mode == "connector" else 0
-            if restored != expected * bytes_per_token or verified != restored:
+            expected_host = expected_host_tokens[actual["name"]] if mode == "connector" else 0
+            gpu_tokens = after["gpu_prefix_tokens"] - before["gpu_prefix_tokens"]
+            expected_gpu = expected_gpu_tokens[actual["name"]]
+            if (restored != expected_host * bytes_per_token or verified != restored
+                    or gpu_tokens != expected_gpu):
                 raise RuntimeError(f"Unexpected restored bytes for {mode}/{actual['name']}")
             if after["bytes_used"] > after["capacity_bytes"]:
                 raise RuntimeError("Host capacity exceeded")
@@ -97,7 +113,8 @@ def validate_reports(reports):
                 raise RuntimeError("Cold request did not populate HostStore")
             summaries.append({
                 "mode": mode, "request": actual["name"], "saved_bytes": saved,
-                "restored_bytes": restored, "reused_tokens": expected,
+                "restored_bytes": restored, "gpu_cached_tokens": gpu_tokens,
+                "host_reused_tokens": expected_host,
                 "tokens_equal": True,
             })
     if reports["eviction"]["requests"][-1]["after"]["store"]["evictions"] == 0:

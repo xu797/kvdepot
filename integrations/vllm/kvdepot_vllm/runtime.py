@@ -32,7 +32,7 @@ def engine_config(model):
         "max_num_seqs": 1,
         "gpu_memory_utilization": 0.35,
         "enforce_eager": True,
-        "enable_prefix_caching": False,
+        "enable_prefix_caching": True,
         "enable_chunked_prefill": False,
         "async_scheduling": False,
         "disable_hybrid_kv_cache_manager": True,

@@ -70,6 +70,8 @@ def test_prefix_identity_and_last_token_recomputation():
     inventory = set(cache.inventory())
     assert matched_tokens(inventory, tokens, 2) == 2
     assert matched_tokens(inventory, tokens + [5], 2) == 4
+    assert matched_tokens(inventory, tokens + [5], 2, start_token=2) == 2
+    assert matched_tokens(inventory, tokens + [5], 2, start_token=4) == 0
     assert matched_tokens(inventory, [1, 2, 9, 4, 5], 2) == 2
     assert matched_tokens(inventory, [9, 2, 3, 4, 5], 2) == 0
     assert matched_tokens({tuple(tokens)}, tokens + [5], 2) == 0

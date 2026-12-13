@@ -27,6 +27,7 @@ from .cache import BlockCache, matched_tokens, native
 class Prefill:
     tokens: list[int]
     block_ids: list[int]
+    local_tokens: int
     load_tokens: int
 
 
@@ -63,6 +64,7 @@ class KvDepotConnector(KVConnectorBase_V1):
         self.saved_bytes = 0
         self.restored_bytes = 0
         self.verified_bytes = 0
+        self.gpu_prefix_tokens = 0
         self.layout = {}
 
         extra = self._kv_transfer_config.kv_connector_extra_config
@@ -117,8 +119,8 @@ class KvDepotConnector(KVConnectorBase_V1):
                 or config.speculative_config is not None
                 or config.lora_config is not None):
             raise ValueError("Only eager FP16 Qwen2 without quantization, LoRA or speculation is supported")
-        if config.cache_config.enable_prefix_caching:
-            raise ValueError("Disable internal prefix caching to isolate host reuse")
+        if not config.cache_config.enable_prefix_caching:
+            raise ValueError("Enable vLLM prefix caching for the GPU-first cache tier")
         if config.attention_config.backend.name != "FLASH_ATTN":
             raise ValueError("KvDepotConnector requires FLASH_ATTN")
         if (len(kv_config.kv_cache_groups) != 1 or kv_config.needs_kv_cache_zeroing
@@ -145,12 +147,27 @@ class KvDepotConnector(KVConnectorBase_V1):
                 or (request.sampling_params is not None
                     and request.sampling_params.prompt_logprobs is not None)):
             raise ValueError("Per-request KV transfer options and prompt logprobs are unsupported")
-        if num_computed_tokens != 0 or request.num_preemptions:
-            raise RuntimeError("Preemption and local prefix hits are unsupported")
-        return matched_tokens(self.inventory, request.prompt_token_ids, self.block_size), False
+        if request.num_preemptions:
+            raise RuntimeError("Preemption is unsupported")
+        # vLLM passes the block-aligned GPU-local hit. Return only the host
+        # suffix beyond that prefix, as required by KVConnectorBase_V1.
+        self.pending_loads[request.request_id] = {
+            "local_tokens": num_computed_tokens,
+            "host_tokens": num_computed_tokens + matched_tokens(
+                self.inventory, request.prompt_token_ids, self.block_size,
+                num_computed_tokens,
+            ),
+        }
+        return max(
+            self.pending_loads[request.request_id]["host_tokens"] - num_computed_tokens,
+            0,
+        ), False
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
-        self.pending_loads[request.request_id] = num_external_tokens
+        pending = self.pending_loads.get(request.request_id)
+        if pending is None:
+            raise RuntimeError("Missing prefix lookup state for allocated request")
+        pending["external_tokens"] = num_external_tokens
 
     def build_connector_meta(self, scheduler_output):
         if scheduler_output.preempted_req_ids:
@@ -158,14 +175,22 @@ class KvDepotConnector(KVConnectorBase_V1):
         meta = StepMetadata()
         for request in scheduler_output.scheduled_new_reqs:
             tokens = request.prompt_token_ids
-            load_tokens = self.pending_loads.pop(request.req_id, 0)
+            pending = self.pending_loads.pop(request.req_id, None)
+            if pending is None:
+                raise RuntimeError("Missing prefix lookup state for scheduled request")
+            local_tokens = pending["local_tokens"]
+            load_tokens = pending.get("external_tokens", 0)
             scheduled = scheduler_output.num_scheduled_tokens[request.req_id]
             if (tokens is None or request.prefill_token_ids != tokens
-                    or request.num_computed_tokens != load_tokens
-                    or load_tokens + scheduled != len(tokens)
+                    or request.num_computed_tokens != local_tokens + load_tokens
+                    or request.num_computed_tokens + scheduled != len(tokens)
+                    or local_tokens % self.block_size
+                    or load_tokens % self.block_size
                     or len(request.block_ids) != 1):
                 raise RuntimeError("Expected one complete prompt prefill in a single step")
-            meta.prefills.append(Prefill(list(tokens), list(request.block_ids[0]), load_tokens))
+            meta.prefills.append(Prefill(
+                list(tokens), list(request.block_ids[0]), local_tokens, load_tokens
+            ))
         if len(meta.prefills) > 1:
             raise RuntimeError("Only one prefill per step is supported")
         return meta
@@ -180,6 +205,19 @@ class KvDepotConnector(KVConnectorBase_V1):
     def request_finished(self, request, block_ids):
         self.pending_loads.pop(request.request_id, None)
         return False, None
+
+    def reset_cache(self) -> bool:
+        """Reset only when vLLM explicitly resets connector state too."""
+        if self.role == KVConnectorRole.WORKER and self.cache is not None:
+            self.cache.store.clear()
+            self.cache._candidates.clear()
+            self.saved_bytes = 0
+            self.restored_bytes = 0
+            self.verified_bytes = 0
+            self.gpu_prefix_tokens = 0
+        self.inventory.clear()
+        self.pending_loads.clear()
+        return True
 
     # Worker hooks: synchronous copies retain ownership until completion.
     def register_kv_caches(self, kv_caches):
@@ -198,10 +236,10 @@ class KvDepotConnector(KVConnectorBase_V1):
             raise ValueError("All KV layers must be on one device")
         self.gpu_caches = kv_caches
 
-    def _blocks(self, prefill, token_count):
+    def _blocks(self, prefill, start_token, token_count):
         keys = self.cache.keys(prefill.tokens[:token_count])
         layers = len(self.layer_names)
-        for index in range(token_count // self.block_size):
+        for index in range(start_token // self.block_size, token_count // self.block_size):
             block_id = prefill.block_ids[index]
             if not 0 <= block_id < self._kv_cache_config.num_blocks:
                 raise RuntimeError("Invalid GPU block ID")
@@ -212,7 +250,11 @@ class KvDepotConnector(KVConnectorBase_V1):
             return
         meta = self._get_connector_metadata()
         for prefill in meta.prefills:
-            for _, block_id, keys in self._blocks(prefill, prefill.load_tokens):
+            self.gpu_prefix_tokens += prefill.local_tokens
+            external_end = prefill.local_tokens + prefill.load_tokens
+            for _, block_id, keys in self._blocks(
+                prefill, prefill.local_tokens, external_end
+            ):
                 payloads = self.cache.read_block(keys)
                 for name, payload in zip(self.layer_names, payloads):
                     target = self.gpu_caches[name][block_id]
@@ -249,7 +291,7 @@ class KvDepotConnector(KVConnectorBase_V1):
             if block_bytes > self.capacity:
                 continue  # A block is cacheable only if every layer fits.
             torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
-            for index, block_id, keys in self._blocks(prefill, len(prefill.tokens)):
+            for index, block_id, keys in self._blocks(prefill, 0, len(prefill.tokens)):
                 if all(self.cache.store.contains(key) for key in keys):
                     continue
                 payloads = [self.gpu_caches[name][block_id].cpu().contiguous().numpy().tobytes()
@@ -267,6 +309,7 @@ class KvDepotConnector(KVConnectorBase_V1):
             "saved_bytes": self.saved_bytes,
             "restored_bytes": self.restored_bytes,
             "verified_bytes": self.verified_bytes,
+            "gpu_prefix_tokens": self.gpu_prefix_tokens,
             "resident_blocks": len(self.cache.inventory()),
             "bytes_used": self.cache.store.bytes_used,
             "capacity_bytes": self.capacity,
