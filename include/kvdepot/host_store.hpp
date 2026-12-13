@@ -60,10 +60,11 @@ class HostStore {
     // index entries and byte accounting, but form one eviction group: erasing
     // or evicting any member removes the whole group and releases the slab.
     // Replacing one member with put() is rejected; erase the group first.
-    [[nodiscard]] std::vector<PutStatus> put_many(
-        std::vector<BlockKey> keys, std::span<const std::byte> slab,
-        std::span<const std::size_t> offsets, std::size_t payload_bytes,
-        std::size_t group_entries);
+    [[nodiscard]] std::vector<PutStatus> put_many(std::vector<BlockKey> keys,
+                                                  std::span<const std::byte> slab,
+                                                  std::span<const std::size_t> offsets,
+                                                  std::size_t payload_bytes,
+                                                  std::size_t group_entries);
 
     // Returns an independent copy, refreshing LRU only after a successful copy.
     // A miss returns nullopt. Allocation failure preserves all store state.
@@ -72,8 +73,7 @@ class HostStore {
     // Copies a hit directly into caller-owned writable storage. The destination
     // must be large enough; a miss returns zero. A successful copy refreshes LRU
     // and increments bytes_read without allocating a temporary payload.
-    [[nodiscard]] std::size_t copy_to(const BlockKey& key,
-                                      std::span<std::byte> destination);
+    [[nodiscard]] std::size_t copy_to(const BlockKey& key, std::span<std::byte> destination);
 
     // Records a lookup but does not refresh LRU order or allocate payloads.
     [[nodiscard]] bool contains(const BlockKey& key) const noexcept;

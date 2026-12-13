@@ -29,9 +29,7 @@ struct HostStore::Impl {
         std::size_t offset = 0;
         std::size_t size = 0;
 
-        [[nodiscard]] const std::byte* data() const noexcept {
-            return payload_data + offset;
-        }
+        [[nodiscard]] const std::byte* data() const noexcept { return payload_data + offset; }
     };
     using EntryList = std::list<Entry>;
 
@@ -113,9 +111,8 @@ PutStatus HostStore::put(BlockKey key, ByteBuffer payload) {
         // Allocate both nodes before evicting. Roll back the list node if the
         // index allocation fails, leaving payloads, LRU and counters untouched.
         const auto* payload_data = storage->data();
-        state.entries.push_front(Impl::Entry{std::move(key), std::move(storage),
-                                              std::move(group), payload_data, 0,
-                                              incoming_bytes});
+        state.entries.push_front(Impl::Entry{std::move(key), std::move(storage), std::move(group),
+                                             payload_data, 0, incoming_bytes});
         try {
             state.index.emplace(state.entries.front().key, state.entries.begin());
         } catch (...) {
@@ -131,10 +128,10 @@ PutStatus HostStore::put(BlockKey key, ByteBuffer payload) {
     return replaced ? PutStatus::replaced : PutStatus::inserted;
 }
 
-std::vector<PutStatus> HostStore::put_many(
-    std::vector<BlockKey> keys, std::span<const std::byte> slab,
-    std::span<const std::size_t> offsets, std::size_t payload_bytes,
-    std::size_t group_entries) {
+std::vector<PutStatus> HostStore::put_many(std::vector<BlockKey> keys,
+                                           std::span<const std::byte> slab,
+                                           std::span<const std::size_t> offsets,
+                                           std::size_t payload_bytes, std::size_t group_entries) {
     if (keys.size() != offsets.size()) {
         throw std::invalid_argument("Key and offset counts must match");
     }
@@ -146,9 +143,9 @@ std::vector<PutStatus> HostStore::put_many(
         keys.size() > impl_->capacity_bytes / payload_bytes) {
         auto& counters = impl_->counters;
         add_counter(counters.rejections, keys.size());
-        return std::vector<PutStatus>(
-            keys.size(), payload_bytes == 0 ? PutStatus::rejected_empty_payload
-                                            : PutStatus::rejected_too_large);
+        return std::vector<PutStatus>(keys.size(), payload_bytes == 0
+                                                       ? PutStatus::rejected_empty_payload
+                                                       : PutStatus::rejected_too_large);
     }
     if (payload_bytes > slab.size() ||
         payload_bytes > std::numeric_limits<std::size_t>::max() / keys.size() ||
@@ -157,8 +154,7 @@ std::vector<PutStatus> HostStore::put_many(
     }
     std::vector<bool> occupied(keys.size(), false);
     for (std::size_t index = 0; index < offsets.size(); ++index) {
-        if (offsets[index] % payload_bytes != 0 ||
-            offsets[index] / payload_bytes >= keys.size() ||
+        if (offsets[index] % payload_bytes != 0 || offsets[index] / payload_bytes >= keys.size() ||
             occupied[offsets[index] / payload_bytes]) {
             throw std::invalid_argument("Payload views exceed the backing slab");
         }
@@ -195,17 +191,16 @@ std::vector<PutStatus> HostStore::put_many(
             std::memcpy(group_storage.data() + member * payload_bytes,
                         slab.data() + offsets[key_index], payload_bytes);
         }
-        storages.push_back(
-            std::make_shared<const ByteBuffer>(std::move(group_storage)));
+        storages.push_back(std::make_shared<const ByteBuffer>(std::move(group_storage)));
     }
     std::size_t inserted = 0;
     for (std::size_t index = 0; index < keys.size(); ++index) {
         bool entry_added = false;
         try {
-            state.entries.push_front(Impl::Entry{
-                std::move(keys[index]), storages[index / group_entries],
-                groups[index / group_entries], storages[index / group_entries]->data(),
-                (index % group_entries) * payload_bytes, payload_bytes});
+            state.entries.push_front(
+                Impl::Entry{std::move(keys[index]), storages[index / group_entries],
+                            groups[index / group_entries], storages[index / group_entries]->data(),
+                            (index % group_entries) * payload_bytes, payload_bytes});
             entry_added = true;
             const auto [_, was_inserted] =
                 state.index.emplace(state.entries.front().key, state.entries.begin());
@@ -249,8 +244,7 @@ std::optional<ByteBuffer> HostStore::get(const BlockKey& key) {
     return result;
 }
 
-std::size_t HostStore::copy_to(const BlockKey& key,
-                               std::span<std::byte> destination) {
+std::size_t HostStore::copy_to(const BlockKey& key, std::span<std::byte> destination) {
     auto& state = *impl_;
     const auto found = state.index.find(key);
     if (found == state.index.end()) {
