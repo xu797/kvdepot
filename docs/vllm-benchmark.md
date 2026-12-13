@@ -39,6 +39,8 @@ export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm${PYTHONPATH:+:$PYTHO
 
 connector 还报告 `load_prepare_enqueue_wall_ms`，它覆盖 HostStore 查找、CPU staging 和提交异步 H2D 操作；实际 GPU 拷贝与等待发生在 layer event 上，不计入这个 CPU wall 字段。这个准备时间是请求时间的一部分，不能再与 wall time 相加。`host_restored_bytes` 和 `gpu_cached_tokens` 用来确认样本真的走了预期缓存层。
 
+`load_phases_ms` 进一步拆分恢复阶段：`key_build` 是 block key 构造，`host_copy` 是 HostStore 查找和写入 pinned staging，`h2d_enqueue` 是 CPU 侧提交 H2D，`h2d_device` 是 CUDA event 测得的设备执行时间。各项是累计值，覆盖该场景的全部重复请求。
+
 首次填充缓存的请求单独报告在 `population` 中，包含保存字节、请求 wall time 和 connector `wait_for_save` 累计时间。它与后续命中样本分开，因为填充请求需要完整计算 prompt 并执行 D2H 保存。
 
 ## 本机初始结果
@@ -65,7 +67,7 @@ connector 还报告 `load_prepare_enqueue_wall_ms`，它覆盖 HostStore 查找�
 
 当前四档都没有得到延迟收益，Host 命中随恢复字节数增长而明显变慢。GPU 命中也没有低于冷算，说明这组 `enforce_eager=True`、单请求、单 token 输出的实验还混入了 vLLM prefix-cache 调度和请求管理开销，不能只用它判断 GPU kernel 本身是否更快。结论是：当前同步 Python/CPU bytes 路径尚未达到可用于加速的状态，下一步应先做内部阶段计时和传输优化。
 
-随后加入了 C++ buffer 接口和复用 pinned host staging。以 512 token prompt 的 5 次测量为例，冷算中位数为 15.29 ms，Host 命中为 51.37 ms；优化前同一组历史结果约为 17.28 ms 和 55.49 ms。connector 内部恢复累计时间从约 131 ms 降到 108 ms（每次约 26 ms 降到 22 ms）。再加入低优先级 CUDA stream 和按 layer event 等待后，冷算中位数为 15.30 ms，Host 命中为 51.58 ms，GPU+Host 为 50.73 ms；本组没有进一步降低端到端延迟。之后增加了批量 C++ buffer 接口，将每个 prefill 的 HostStore 查找和拷贝合并为一次 Python/C++ 调用，并直接写入 pinned staging。这个改动尚未在 GPU 环境重新测量，不能据此声称端到端延迟改善；当前执行环境没有可用的 NVIDIA 驱动。后续需要在 RTX 3090 上先复跑正确性和基准，再判断它是否降低恢复准备时间。
+随后加入了 C++ buffer 接口和复用 pinned host staging。以 512 token prompt 的 5 次测量为例，冷算中位数为 15.29 ms，Host 命中为 51.37 ms；优化前同一组历史结果约为 17.28 ms 和 55.49 ms。connector 内部恢复累计时间从约 131 ms 降到 108 ms（每次约 26 ms 降到 22 ms）。再加入低优先级 CUDA stream 和按 layer event 等待后，冷算中位数为 15.30 ms，Host 命中为 51.58 ms，GPU+Host 为 50.73 ms；本组没有进一步降低端到端延迟。批量 C++ buffer 接口把 HostStore 访问合并为每个 prefill 一次 Python/C++ 调用，直接写入 pinned staging；随后将传输目标合并成单个连续 buffer，减少每个 block/layer 创建 NumPy 视图的开销。RTX 3090 上连续 buffer 版本的冷算中位数为 15.36 ms，Host 命中为 49.31 ms，GPU+Host 为 48.46 ms；Host 命中恢复准备时间累计 98.98 ms/5 次，约 19.80 ms/次。进一步发现 H2D 是主要瓶颈：原先每个 layer/block 单独提交约 744 次拷贝，设备时间约 75 ms。按 layer 合并连续 GPU block 后，512 token、5 次测量的冷算中位数为 15.40 ms，Host 命中为 35.22 ms，GPU+Host 为 35.15 ms；Host 命中恢复准备时间累计 28.80 ms/5 次，分项计时为 HostStore CPU 拷贝 21.82 ms、H2D 提交 4.68 ms、H2D 设备执行 4.42 ms。GPU correctness validation 的 connector 和 eviction 场景均通过。Host 恢复仍慢于重计算，下一步应继续优化 HostStore CPU 拷贝，或在多请求场景验证 CPU 搬运与 forward 的重叠。
 
 ## 下一轮实验
 

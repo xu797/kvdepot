@@ -126,6 +126,7 @@ def run_connector(model, repeats, target_tokens):
         gpu_tokens = 0
         host_bytes = 0
         load_ns = 0
+        phase_ns = {}
         for _ in range(repeats):
             prepare()
             before = snapshot(llm)
@@ -137,6 +138,8 @@ def run_connector(model, repeats, target_tokens):
             gpu_tokens += after["gpu_prefix_tokens"] - before["gpu_prefix_tokens"]
             host_bytes += after["restored_bytes"] - before["restored_bytes"]
             load_ns += after["load_wall_ns"] - before["load_wall_ns"]
+            for phase, value in after["load_phase_ns"].items():
+                phase_ns[phase] = phase_ns.get(phase, 0) + value - before["load_phase_ns"][phase]
         if gpu_tokens != expected_gpu:
             raise RuntimeError(f"{name}: expected {expected_gpu} GPU tokens, got {gpu_tokens}")
         bytes_per_token = (2 * hf["num_hidden_layers"] * hf["num_key_value_heads"]
@@ -152,6 +155,9 @@ def run_connector(model, repeats, target_tokens):
             "gpu_cached_tokens": gpu_tokens,
             "host_restored_bytes": host_bytes,
             "load_prepare_enqueue_wall_ms": load_ns / 1_000_000.0,
+            "load_phases_ms": {
+                phase: value / 1_000_000.0 for phase, value in phase_ns.items()
+            },
         })
 
     collect("gpu_hit", lambda: None, cacheable_tokens * repeats, 0)

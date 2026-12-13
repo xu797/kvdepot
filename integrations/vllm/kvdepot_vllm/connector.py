@@ -70,6 +70,13 @@ class KvDepotConnector(KVConnectorBase_V1):
         self.verified_bytes = 0
         self.gpu_prefix_tokens = 0
         self.load_wall_ns = 0
+        self.load_phase_ns = {
+            "key_build": 0,
+            "host_copy": 0,
+            "h2d_enqueue": 0,
+            "h2d_device": 0,
+        }
+        self.load_device_events = []
         self.save_wall_ns = 0
         self.layout = {}
 
@@ -222,6 +229,9 @@ class KvDepotConnector(KVConnectorBase_V1):
             self.verified_bytes = 0
             self.gpu_prefix_tokens = 0
             self.load_wall_ns = 0
+            for phase in self.load_phase_ns:
+                self.load_phase_ns[phase] = 0
+            self.load_device_events.clear()
             self.save_wall_ns = 0
             self.load_events.clear()
         self.inventory.clear()
@@ -264,6 +274,17 @@ class KvDepotConnector(KVConnectorBase_V1):
             self.pinned_staging = torch.empty(size, dtype=torch.uint8, pin_memory=True)
         return self.pinned_staging[:size]
 
+    @staticmethod
+    def _block_runs(blocks):
+        """Group adjacent scheduler block IDs so each run can use one copy."""
+        if not blocks:
+            return
+        start = 0
+        for index in range(1, len(blocks) + 1):
+            if index == len(blocks) or blocks[index][1] != blocks[index - 1][1] + 1:
+                yield start, index
+                start = index
+
     def start_load_kv(self, forward_context, **kwargs):
         if not self.has_connector_metadata():
             return
@@ -279,44 +300,69 @@ class KvDepotConnector(KVConnectorBase_V1):
                                * self.cache.config.head_dim * self.block_size * 2)
                 num_blocks = prefill.load_tokens // self.block_size
                 staging = self._staging_buffer(num_blocks * block_bytes)
-                blocks = list(self._blocks(prefill, prefill.local_tokens, external_end))
+                phase_started_ns = time.perf_counter_ns()
+                keys = self.cache.keys(prefill.tokens[:external_end])
+                first_block = prefill.local_tokens // self.block_size
+                blocks = []
+                for index in range(first_block, external_end // self.block_size):
+                    block_id = prefill.block_ids[index]
+                    if not 0 <= block_id < self._kv_cache_config.num_blocks:
+                        raise RuntimeError("Invalid GPU block ID")
+                    key_start = index * len(self.layer_names)
+                    blocks.append((index, block_id,
+                                   keys[key_start:key_start + len(self.layer_names)]))
+                self.load_phase_ns["key_build"] += time.perf_counter_ns() - phase_started_ns
                 layer_bytes = (2 * self.cache.config.num_kv_heads
                                * self.cache.config.head_dim * self.block_size * 2)
-                restore_keys = []
-                destinations = []
-                for block_offset, (_, _, block_keys) in enumerate(blocks):
-                    for layer_index, key in enumerate(block_keys):
-                        start = (layer_index * num_blocks + block_offset) * layer_bytes
-                        destinations.append(staging[start:start + layer_bytes].numpy())
-                        restore_keys.append(key)
+                restore_keys = [
+                    block_keys[layer_index]
+                    for layer_index in range(len(self.layer_names))
+                    for _, _, block_keys in blocks
+                ]
 
-                copied = self.cache.copy_many_to(restore_keys, destinations)
+                phase_started_ns = time.perf_counter_ns()
+                copied = self.cache.copy_many_to(restore_keys, staging, layer_bytes)
+                self.load_phase_ns["host_copy"] += time.perf_counter_ns() - phase_started_ns
                 self.restored_bytes += sum(copied)
 
                 self.load_events = {}
+                h2d_start = torch.cuda.Event(enable_timing=True)
+                h2d_end = torch.cuda.Event(enable_timing=True)
+                phase_started_ns = time.perf_counter_ns()
                 with torch.cuda.stream(self.load_stream):
+                    h2d_start.record(self.load_stream)
                     for layer_index, name in enumerate(self.layer_names):
-                        for block_offset, (_, block_id, _) in enumerate(blocks):
-                            target = self.gpu_caches[name][block_id]
-                            start = (layer_index * num_blocks + block_offset) * layer_bytes
+                        for run_start, run_end in self._block_runs(blocks):
+                            first_block = blocks[run_start][1]
+                            last_block = blocks[run_end - 1][1] + 1
+                            target = self.gpu_caches[name][first_block:last_block]
+                            start = (layer_index * num_blocks + run_start) * layer_bytes
+                            run_bytes = (run_end - run_start) * layer_bytes
                             if self.verify_restores:
                                 target.fill_(float("nan"))
-                            source = staging[start:start + layer_bytes].view(torch.float16)
+                            source = staging[start:start + run_bytes].view(torch.float16)
                             target.copy_(source.reshape(target.shape), non_blocking=True)
                         event = torch.cuda.Event()
                         event.record(self.load_stream)
                         self.load_events[name] = event
+                    h2d_end.record(self.load_stream)
+                self.load_phase_ns["h2d_enqueue"] += time.perf_counter_ns() - phase_started_ns
+                self.load_device_events.append((h2d_start, h2d_end))
 
                 if self.verify_restores:
                     self.load_stream.synchronize()
                     for layer_index, name in enumerate(self.layer_names):
-                        for block_offset, (_, block_id, _) in enumerate(blocks):
-                            start = (layer_index * num_blocks + block_offset) * layer_bytes
-                            expected = bytes(staging[start:start + layer_bytes])
-                            actual = self.gpu_caches[name][block_id].cpu().contiguous().numpy().tobytes()
+                        for run_start, run_end in self._block_runs(blocks):
+                            start = (layer_index * num_blocks + run_start) * layer_bytes
+                            run_bytes = (run_end - run_start) * layer_bytes
+                            expected = bytes(staging[start:start + run_bytes])
+                            first_block = blocks[run_start][1]
+                            last_block = blocks[run_end - 1][1] + 1
+                            actual = (self.gpu_caches[name][first_block:last_block]
+                                      .cpu().contiguous().numpy().tobytes())
                             if actual != expected:
                                 raise RuntimeError("Restored KV bytes differ from HostStore")
-                            self.verified_bytes += layer_bytes
+                            self.verified_bytes += run_bytes
         finally:
             self.load_wall_ns += time.perf_counter_ns() - started_ns
 
@@ -382,12 +428,17 @@ class KvDepotConnector(KVConnectorBase_V1):
 
     def snapshot(self):
         """Read-only diagnostics, callable through vLLM's collective RPC."""
+        for start, end in self.load_device_events:
+            end.synchronize()
+            self.load_phase_ns["h2d_device"] += int(start.elapsed_time(end) * 1_000_000)
+        self.load_device_events.clear()
         return {
             "saved_bytes": self.saved_bytes,
             "restored_bytes": self.restored_bytes,
             "verified_bytes": self.verified_bytes,
             "gpu_prefix_tokens": self.gpu_prefix_tokens,
             "load_wall_ns": self.load_wall_ns,
+            "load_phase_ns": dict(self.load_phase_ns),
             "save_wall_ns": self.save_wall_ns,
             "resident_blocks": len(self.cache.inventory()),
             "bytes_used": self.cache.store.bytes_used,

@@ -102,6 +102,16 @@ def test_copy_many_to_buffers_copies_multiple_payloads():
         store.copy_many_to_buffers(keys[:1], destinations)
 
 
+def test_copy_many_to_buffer_uses_one_contiguous_destination():
+    keys = native.make_block_keys(config(), [1, 2, 3, 4])
+    store = native.HostStore(16)
+    store.put(keys[0], b"aaaa")
+    store.put(keys[1], b"bbbb")
+    destination = bytearray(8)
+    assert store.copy_many_to_buffer(keys[:2], destination, 4) == [4, 4]
+    assert destination == bytearray(b"aaaabbbb")
+
+
 def test_prefix_identity_and_last_token_recomputation():
     cache = BlockCache(config())
     tokens = [1, 2, 3, 4]

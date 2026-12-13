@@ -2,6 +2,7 @@
 #include <pybind11/stl.h>
 
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 #include "kvdepot/host_store.hpp"
@@ -174,6 +175,48 @@ PYBIND11_MODULE(_kvdepot, module) {
                 copied.push_back(store.copy_to(
                     keys[index], std::span<std::byte>(
                                      static_cast<std::byte*>(info.ptr), byte_count)));
+            }
+            return copied;
+        })
+        .def("copy_many_to_buffer", [](HostStore& store,
+                                       const std::vector<BlockKey>& keys,
+                                       py::buffer output,
+                                       std::size_t bytes_per_payload) {
+            if (bytes_per_payload == 0 ||
+                (keys.size() != 0 && bytes_per_payload >
+                                         std::numeric_limits<std::size_t>::max() / keys.size())) {
+                throw std::invalid_argument("Invalid payload size");
+            }
+            auto info = output.request();
+            if (info.readonly) {
+                throw std::invalid_argument("Destination buffer must be writable");
+            }
+            if (info.ndim == 0) {
+                throw std::invalid_argument("Destination buffer must be C-contiguous");
+            }
+            py::ssize_t expected_stride = info.itemsize;
+            for (py::ssize_t dimension = info.ndim; dimension-- > 0;) {
+                if (info.shape[static_cast<std::size_t>(dimension)] > 1 &&
+                    info.strides[static_cast<std::size_t>(dimension)] != expected_stride) {
+                    throw std::invalid_argument("Destination buffer must be C-contiguous");
+                }
+                expected_stride *= info.shape[static_cast<std::size_t>(dimension)];
+            }
+            const auto output_bytes = static_cast<std::size_t>(info.size) *
+                                      static_cast<std::size_t>(info.itemsize);
+            const auto required_bytes = keys.size() * bytes_per_payload;
+            if (output_bytes < required_bytes) {
+                throw std::invalid_argument("Destination buffer is smaller than the payload batch");
+            }
+
+            std::vector<std::size_t> copied;
+            copied.reserve(keys.size());
+            auto* output_data = static_cast<std::byte*>(info.ptr);
+            for (std::size_t index = 0; index < keys.size(); ++index) {
+                copied.push_back(store.copy_to(
+                    keys[index], std::span<std::byte>(
+                                     output_data + index * bytes_per_payload,
+                                     bytes_per_payload)));
             }
             return copied;
         })

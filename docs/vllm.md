@@ -114,7 +114,7 @@ CPU CI 通过 `uv sync --locked --only-group bindings` 只安装绑定测试依�
 
 保存对象是 prefill 已完成的整块 prompt KV，不保存 decode 新生成的 token，也不保存不完整尾块。查找从首块开始，遇到缺口立即停止。即便整个 prompt 都命中，也至少留一个 token 计算 logits：48 token、block=16 的整块 prompt 最多复用 32 token；53 token 的 prompt 最多复用 48 token。
 
-vLLM 0.35.0 的每层逻辑 view 是 `[B, H, N, 2D]`。实测物理布局为 `LBNHC`，shape `[38656, 2, 16, 128]`，stride `[4096, 128, 256, 1]`，不能把每个逻辑 view 误当成连续内存。保存通过 `tensor[block_id].cpu().contiguous()` 规范化为逻辑 `[H,N,2D]`，放入可复用的 pinned staging，再以 NumPy buffer 交给 C++。恢复时 C++ 批量接口直接将所有 block/layer payload 写入 pinned staging 的 NumPy 视图，避免创建每个 payload 的临时 Python bytes 或 C++ 快照，并将 Python/C++ 调用次数从每层每块一次降到每个 prefill 一次；之后由 PyTorch 按 layer 拷贝到原 stride 的 GPU view。层名排序在一次引擎生命周期内固定，并纳入模型命名空间。
+vLLM 0.35.0 的每层逻辑 view 是 `[B, H, N, 2D]`。实测物理布局为 `LBNHC`，shape `[38656, 2, 16, 128]`，stride `[4096, 128, 256, 1]`，不能把每个逻辑 view 误当成连续内存。保存通过 `tensor[block_id].cpu().contiguous()` 规范化为逻辑 `[H,N,2D]`，放入可复用的 pinned staging，再以 NumPy buffer 交给 C++。恢复时 C++ 批量接口直接将所有 block/layer payload 写入一个 pinned staging 的 NumPy 视图，避免创建每个 payload 的临时 Python bytes 或 C++ 快照，并将 Python/C++ 调用次数从每层每块一次降到每个 prefill 一次；之后按 layer 检测相邻 GPU block ID，将连续 block 合并为单次 H2D 拷贝，再写入原 stride 的 GPU view。层名排序在一次引擎生命周期内固定，并纳入模型命名空间。
 
 CUDA 搬运由当前 PyTorch runtime 执行，保存方向在 forward 后按批次复制并显式同步；恢复方向使用低优先级 CUDA stream，并为每个 layer 记录 event，attention 进入该 layer 前通过 `wait_for_layer_load` 等待。这样第一版无需把阶段 4 的 CUDA 12.8 `CudaTransfer` 与 PyTorch CUDA 13.0 runtime 混合链接。传输仍受单请求调度限制，尚未证明能与真实 forward 有效重叠；扩大并发前需要重新设计 staging 生命周期和调度预留。
 
