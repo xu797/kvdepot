@@ -8,6 +8,7 @@ keeps that inventory valid until the next load; no background eviction exists.
 from dataclasses import dataclass, field
 import importlib.metadata
 import json
+import time
 
 import torch
 
@@ -60,11 +61,14 @@ class KvDepotConnector(KVConnectorBase_V1):
         self.inventory = set()
         self.pending_loads = {}
         self.gpu_caches = {}
+        self.pinned_staging = None
         self.cache = None
         self.saved_bytes = 0
         self.restored_bytes = 0
         self.verified_bytes = 0
         self.gpu_prefix_tokens = 0
+        self.load_wall_ns = 0
+        self.save_wall_ns = 0
         self.layout = {}
 
         extra = self._kv_transfer_config.kv_connector_extra_config
@@ -215,6 +219,8 @@ class KvDepotConnector(KVConnectorBase_V1):
             self.restored_bytes = 0
             self.verified_bytes = 0
             self.gpu_prefix_tokens = 0
+            self.load_wall_ns = 0
+            self.save_wall_ns = 0
         self.inventory.clear()
         self.pending_loads.clear()
         return True
@@ -245,35 +251,60 @@ class KvDepotConnector(KVConnectorBase_V1):
                 raise RuntimeError("Invalid GPU block ID")
             yield index, block_id, keys[index * layers:(index + 1) * layers]
 
+    def _staging_buffer(self, size):
+        if size <= 0 or size > self.capacity:
+            raise ValueError("Pinned staging request is outside the configured capacity")
+        if self.pinned_staging is None or self.pinned_staging.numel() < size:
+            self.pinned_staging = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+        return self.pinned_staging[:size]
+
     def start_load_kv(self, forward_context, **kwargs):
         if not self.has_connector_metadata():
             return
+        started_ns = time.perf_counter_ns()
         meta = self._get_connector_metadata()
-        for prefill in meta.prefills:
-            self.gpu_prefix_tokens += prefill.local_tokens
-            external_end = prefill.local_tokens + prefill.load_tokens
-            for _, block_id, keys in self._blocks(
-                prefill, prefill.local_tokens, external_end
-            ):
-                payloads = self.cache.read_block(keys)
-                for name, payload in zip(self.layer_names, payloads):
-                    target = self.gpu_caches[name][block_id]
-                    if len(payload) != target.numel() * target.element_size():
-                        raise RuntimeError("Cached KV payload has the wrong byte size")
-                    source = torch.frombuffer(bytearray(payload), dtype=torch.float16)
-                    if self.verify_restores:
-                        # Poison only allocated destination blocks, proving that
-                        # correctness does not depend on leftover GPU contents.
-                        target.fill_(float("nan"))
-                    target.copy_(source.reshape(target.shape), non_blocking=False)
-                    if self.verify_restores:
+        try:
+            for prefill in meta.prefills:
+                self.gpu_prefix_tokens += prefill.local_tokens
+                if prefill.load_tokens == 0:
+                    continue
+                external_end = prefill.local_tokens + prefill.load_tokens
+                block_bytes = (len(self.layer_names) * 2 * self.cache.config.num_kv_heads
+                               * self.cache.config.head_dim * self.block_size * 2)
+                num_blocks = prefill.load_tokens // self.block_size
+                staging = self._staging_buffer(num_blocks * block_bytes)
+                transfers = []
+                offset = 0
+                for _, block_id, keys in self._blocks(prefill, prefill.local_tokens,
+                                                       external_end):
+                    payloads = self.cache.read_block(keys)
+                    for name, payload in zip(self.layer_names, payloads):
+                        target = self.gpu_caches[name][block_id]
+                        if len(payload) != target.numel() * target.element_size():
+                            raise RuntimeError("Cached KV payload has the wrong byte size")
+                        payload_bytes = target.numel() * target.element_size()
+                        source = torch.frombuffer(payload, dtype=torch.uint8)
+                        staging[offset:offset + payload_bytes].copy_(source)
+                        transfers.append((target, offset, payload_bytes, payload))
+                        offset += payload_bytes
+                        if self.verify_restores:
+                            # Poison only allocated destination blocks, proving that
+                            # correctness does not depend on leftover GPU contents.
+                            target.fill_(float("nan"))
+                        self.restored_bytes += len(payload)
+                for target, start, payload_bytes, _ in transfers:
+                    source = staging[start:start + payload_bytes].view(torch.float16)
+                    target.copy_(source.reshape(target.shape), non_blocking=True)
+                if transfers:
+                    torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
+                if self.verify_restores:
+                    for target, _, payload_bytes, payload in transfers:
                         actual = target.cpu().contiguous().numpy().tobytes()
-                        if actual != payload:
+                        if actual != bytes(payload):
                             raise RuntimeError("Restored KV bytes differ from HostStore")
-                        self.verified_bytes += len(payload)
-                    self.restored_bytes += len(payload)
-            if prefill.load_tokens:
-                torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
+                        self.verified_bytes += payload_bytes
+        finally:
+            self.load_wall_ns += time.perf_counter_ns() - started_ns
 
     def wait_for_layer_load(self, layer_name):
         pass  # start_load_kv completes every restore before forward.
@@ -284,21 +315,49 @@ class KvDepotConnector(KVConnectorBase_V1):
     def wait_for_save(self):
         if not self.has_connector_metadata():
             return
-        for prefill in self._get_connector_metadata().prefills:
-            config = self.cache.config
-            block_bytes = (len(self.layer_names) * 2 * config.num_kv_heads
-                           * config.head_dim * self.block_size * 2)
-            if block_bytes > self.capacity:
-                continue  # A block is cacheable only if every layer fits.
-            torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
-            for index, block_id, keys in self._blocks(prefill, 0, len(prefill.tokens)):
-                if all(self.cache.store.contains(key) for key in keys):
+        started_ns = time.perf_counter_ns()
+        try:
+            for prefill in self._get_connector_metadata().prefills:
+                config = self.cache.config
+                block_bytes = (len(self.layer_names) * 2 * config.num_kv_heads
+                               * config.head_dim * self.block_size * 2)
+                if block_bytes > self.capacity:
+                    continue  # A block is cacheable only if every layer fits.
+                blocks = [
+                    (index, block_id, keys)
+                    for index, block_id, keys in self._blocks(prefill, 0,
+                                                               len(prefill.tokens))
+                    if not all(self.cache.store.contains(key) for key in keys)
+                ]
+                blocks_per_batch = self.capacity // block_bytes
+                if blocks and blocks_per_batch == 0:
                     continue
-                payloads = [self.gpu_caches[name][block_id].cpu().contiguous().numpy().tobytes()
-                            for name in self.layer_names]
-                end = (index + 1) * self.block_size
-                self.cache.put_block(prefill.tokens[:end], keys, payloads)
-                self.saved_bytes += sum(map(len, payloads))
+                for batch_start in range(0, len(blocks), blocks_per_batch):
+                    batch = blocks[batch_start:batch_start + blocks_per_batch]
+                    staging = self._staging_buffer(len(batch) * block_bytes)
+                    transfers = []
+                    offset = 0
+                    for index, block_id, keys in batch:
+                        for name in self.layer_names:
+                            source = self.gpu_caches[name][block_id]
+                            payload_bytes = source.numel() * source.element_size()
+                            target = staging[offset:offset + payload_bytes].view(torch.float16)
+                            target.copy_(source.reshape(-1), non_blocking=True)
+                            transfers.append((index, keys, offset, payload_bytes))
+                            offset += payload_bytes
+                    torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
+                    for block_start in range(0, len(transfers), len(self.layer_names)):
+                        layer_transfers = transfers[block_start:block_start + len(self.layer_names)]
+                        index, keys, _, _ = layer_transfers[0]
+                        payloads = [
+                            staging[start:start + payload_bytes].numpy()
+                            for _, _, start, payload_bytes in layer_transfers
+                        ]
+                        end = (index + 1) * self.block_size
+                        self.cache.put_block(prefill.tokens[:end], keys, payloads)
+                        self.saved_bytes += sum(int(payload.nbytes) for payload in payloads)
+        finally:
+            self.save_wall_ns += time.perf_counter_ns() - started_ns
 
     def build_connector_worker_meta(self):
         return WorkerMetadata(self.cache.inventory())
@@ -310,6 +369,8 @@ class KvDepotConnector(KVConnectorBase_V1):
             "restored_bytes": self.restored_bytes,
             "verified_bytes": self.verified_bytes,
             "gpu_prefix_tokens": self.gpu_prefix_tokens,
+            "load_wall_ns": self.load_wall_ns,
+            "save_wall_ns": self.save_wall_ns,
             "resident_blocks": len(self.cache.inventory()),
             "bytes_used": self.cache.store.bytes_used,
             "capacity_bytes": self.capacity,

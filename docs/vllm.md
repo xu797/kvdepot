@@ -114,9 +114,9 @@ CPU CI 通过 `uv sync --locked --only-group bindings` 只安装绑定测试依�
 
 保存对象是 prefill 已完成的整块 prompt KV，不保存 decode 新生成的 token，也不保存不完整尾块。查找从首块开始，遇到缺口立即停止。即便整个 prompt 都命中，也至少留一个 token 计算 logits：48 token、block=16 的整块 prompt 最多复用 32 token；53 token 的 prompt 最多复用 48 token。
 
-vLLM 0.35.0 的每层逻辑 view 是 `[B, H, N, 2D]`。实测物理布局为 `LBNHC`，shape `[38656, 2, 16, 128]`，stride `[4096, 128, 256, 1]`，不能把每个逻辑 view 误当成连续内存。保存通过 `tensor[block_id].cpu().contiguous()` 规范化为逻辑 `[H,N,2D]` 字节；恢复先还原相同形状，再 `copy_` 到原 stride 的 view。层名排序在一次引擎生命周期内固定，并纳入模型命名空间。
+vLLM 0.35.0 的每层逻辑 view 是 `[B, H, N, 2D]`。实测物理布局为 `LBNHC`，shape `[38656, 2, 16, 128]`，stride `[4096, 128, 256, 1]`，不能把每个逻辑 view 误当成连续内存。保存通过 `tensor[block_id].cpu().contiguous()` 规范化为逻辑 `[H,N,2D]`，放入可复用的 pinned staging，再以 NumPy buffer 交给 C++；恢复时先把 C++ 拥有的快照装入 pinned staging，再批量 `copy_` 到原 stride 的 GPU view。层名排序在一次引擎生命周期内固定，并纳入模型命名空间。
 
-CUDA 搬运由当前 PyTorch runtime 执行，`wait_for_save` 在 forward 后显式同步，`start_load_kv` 在 forward 前完成恢复。这样第一版无需把阶段 4 的 CUDA 12.8 `CudaTransfer` 与 PyTorch CUDA 13.0 runtime 混合链接。代价是同步、打包和 Python/C++ 之间的额外复制；未来优化 pinned buffer 或异步传输时需重新设计生命周期和调度预留。
+CUDA 搬运由当前 PyTorch runtime 执行，`wait_for_save` 在 forward 后按批次复制并显式同步，`start_load_kv` 在 forward 前把批次恢复到 GPU。这样第一版无需把阶段 4 的 CUDA 12.8 `CudaTransfer` 与 PyTorch CUDA 13.0 runtime 混合链接。当前仍是同步路径；未来使用独立 CUDA stream/event 进行异步传输时需重新设计 staging 生命周期和调度预留。
 
 connector 的 `capacity_bytes` 必须是正整数，因为 key 配置要求有效的正容量；底层独立 `HostStore` 仍允许零容量。容量只限制 C++ 常驻 payload，不包括 key、scheduler 清单、Python 对象和临时传输副本。一个完整 block 的全部层超过容量时跳过保存。C++ 仍按单层 key 执行 LRU，可能留下缺层 block；这些残留占用容量，但不会被报告为可复用。统计中的 lookup 包含可用性核对，不能直接等同于用户请求数。
 

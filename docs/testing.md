@@ -2,6 +2,8 @@
 
 阶段 6 使用独立 uv 环境提供 CPU Python 绑定测试和真实 vLLM 缓存复用测试，构建及运行命令见 [vLLM 适配与验证](vllm.md)。`baseline.py` 检查无 connector 的推理；`validate.py` 对比无缓存、host 复用和淘汰场景。GPU 集成测试不属于默认 CTest；CPU 绑定测试有独立 CI job。
 
+性能测量使用独立的 [vLLM 性能测量说明](vllm-benchmark.md) 和 `integrations/vllm/benchmark.py`，不使用逐字节恢复校验，也不把引擎启动、预热和缓存重置计入请求时间。
+
 默认预设测试 CPU host store，不需要 GPU、CUDA 或模型权重。阶段 4 新增可选 CUDA 预设，用真实 GPU 验证传输。
 
 ## 环境与构建

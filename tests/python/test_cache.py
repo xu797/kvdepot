@@ -23,8 +23,9 @@ def test_binary_bytes_ownership_and_miss():
     cache.put_block([1, 2], keys, [payload, b"abcd"])
     snapshot = cache.read_block(keys)
     cache.store.clear()
-    assert snapshot == [payload, b"abcd"]
+    assert [bytes(item) for item in snapshot] == [payload, b"abcd"]
     assert cache.store.get(keys[0]) is None
+    assert bytes(snapshot[0]) == payload
     assert cache.inventory() == ()
     assert cache.store.stats()["bytes_read"] == 8
 
@@ -59,6 +60,19 @@ def test_native_store_zero_capacity():
     assert store.put(key, b"aaaa") == native.PutStatus.rejected_too_large
     assert store.get(key) is None
     assert store.bytes_used == 0
+
+
+def test_buffer_put_copies_input_and_view_owns_snapshot():
+    key = native.make_block_keys(config(), [1, 2])[0]
+    store = native.HostStore(16)
+    source = bytearray(b"\x00\xff\x80\x01")
+    assert store.put_buffer(key, source) == native.PutStatus.inserted
+    source[:] = b"xxxx"
+    snapshot = store.get_view(key)
+    store.clear()
+    assert snapshot.nbytes == 4
+    assert bytes(snapshot) == b"\x00\xff\x80\x01"
+    assert bytes(memoryview(snapshot)) == b"\x00\xff\x80\x01"
 
 
 def test_prefix_identity_and_last_token_recomputation():

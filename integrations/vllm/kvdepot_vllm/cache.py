@@ -13,14 +13,15 @@ class BlockCache:
         return native.make_block_keys(self.config, tokens)
 
     def put_block(self, prefix: list[int], keys: list[native.BlockKey],
-                  payloads: list[bytes]) -> bool:
+                  payloads: list[object]) -> bool:
         """Publish after all layers commit; partial eviction is never a hit."""
         if len(keys) != self.config.num_layers or len(payloads) != len(keys):
             raise ValueError("A block must include every layer")
-        if sum(map(len, payloads)) > self.store.capacity_bytes:
+        byte_sizes = [getattr(payload, "nbytes", len(payload)) for payload in payloads]
+        if sum(byte_sizes) > self.store.capacity_bytes:
             return False
         for key, payload in zip(keys, payloads):
-            status = self.store.put(key, payload)
+            status = self.store.put_buffer(key, payload)
             if status not in (native.PutStatus.inserted, native.PutStatus.replaced):
                 raise RuntimeError(f"HostStore rejected KV payload: {status}")
         self._candidates[tuple(prefix)] = keys
@@ -34,8 +35,8 @@ class BlockCache:
         }
         return tuple(self._candidates)
 
-    def read_block(self, keys: list[native.BlockKey]) -> list[bytes]:
-        payloads = [self.store.get(key) for key in keys]
+    def read_block(self, keys: list[native.BlockKey]) -> list[native.OwnedPayload]:
+        payloads = [self.store.get_view(key) for key in keys]
         if any(payload is None for payload in payloads):
             # Scheduling has already skipped prefill. Continuing would use
             # uninitialized KV, so fail the step instead of pretending a miss.

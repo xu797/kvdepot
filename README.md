@@ -66,6 +66,17 @@ find include src cuda tests examples benchmarks bindings -type f \( -name '*.cpp
 
 See the [roadmap](docs/roadmap.md), [API contracts](docs/api.md), [prefix design](docs/prefix.md), [testing guide](docs/testing.md), [CPU benchmarks](docs/benchmarks.md), [CUDA design](docs/cuda.md), and [lifecycle measurements](docs/lifecycle.md). Documents under `docs/` are written in Chinese; all other repository content uses English.
 
+Measure the current vLLM cache paths with a controlled local workload:
+
+```bash
+export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm"
+.venv/bin/python integrations/vllm/benchmark.py \
+  --model /absolute/path/to/Qwen2.5-0.5B-Instruct \
+  --prompt-tokens 53 --repeats 5
+```
+
+This reports cold recompute, GPU hit, host hit, and GPU-plus-host latency. See the [vLLM performance guide](docs/vllm-benchmark.md) for timing boundaries and interpretation.
+
 ## Optional vLLM baseline
 
 Stage 6 starts with an isolated Linux x86_64, Python 3.11 environment pinned to vLLM 0.35.0. Install the optional dependencies with uv, then run a local Qwen2.5-0.5B-Instruct snapshot:
@@ -92,7 +103,7 @@ export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm${PYTHONPATH:+:$PYTHO
   --model /absolute/path/to/Qwen2.5-0.5B-Instruct
 ```
 
-Validation compares independent baseline, connector, and small-capacity eviction runs, checks exact output token IDs, and verifies restored KV bytes after poisoning destination blocks. Results and logs are in `build/vllm/integration/`. The adapter requires single-GPU eager execution, one active request, full attention, and disabled chunked prefill and asynchronous scheduling; vLLM's GPU prefix caching remains enabled and is the first cache tier. See the [setup, design, and validation guide](docs/vllm.md) for the full supported scope.
+Validation compares independent baseline, connector, and small-capacity eviction runs, checks exact output token IDs, and verifies restored KV bytes after poisoning destination blocks. Results and logs are in `build/vllm/integration/`. The adapter requires single-GPU eager execution, one active request, full attention, and disabled chunked prefill and asynchronous scheduling; vLLM's GPU prefix caching remains enabled and is the first cache tier. See the [setup, design, and validation guide](docs/vllm.md) for the full supported scope. The controlled benchmark does not show a latency benefit yet; see the [vLLM performance guide](docs/vllm-benchmark.md).
 
 ## Optional CUDA backend
 

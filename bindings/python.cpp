@@ -10,6 +10,18 @@
 namespace py = pybind11;
 using namespace kvdepot;
 
+class OwnedPayload {
+   public:
+    explicit OwnedPayload(ByteBuffer bytes) : bytes_(std::move(bytes)) {}
+
+    [[nodiscard]] std::size_t size() const noexcept { return bytes_.size(); }
+    [[nodiscard]] std::byte* data() noexcept { return bytes_.data(); }
+    [[nodiscard]] const std::byte* data() const noexcept { return bytes_.data(); }
+
+   private:
+    ByteBuffer bytes_;
+};
+
 // Keep the GIL: HostStore is single-threaded. Only CPU bytes cross this boundary;
 // the binding deliberately does not link against PyTorch or a CUDA runtime.
 PYBIND11_MODULE(_kvdepot, module) {
@@ -40,6 +52,17 @@ PYBIND11_MODULE(_kvdepot, module) {
         .value("rejected_invalid_key", PutStatus::rejected_invalid_key)
         .value("rejected_empty_payload", PutStatus::rejected_empty_payload)
         .value("rejected_too_large", PutStatus::rejected_too_large);
+    py::class_<OwnedPayload>(module, "OwnedPayload", py::buffer_protocol())
+        .def_buffer([](OwnedPayload& payload) {
+            return py::buffer_info(payload.data(), sizeof(unsigned char),
+                                   py::format_descriptor<unsigned char>::format(), 1,
+                                   {static_cast<py::ssize_t>(payload.size())}, {1}, false);
+        })
+        .def_property_readonly("nbytes", &OwnedPayload::size)
+        .def("__len__", &OwnedPayload::size)
+        .def("__bytes__", [](const OwnedPayload& payload) {
+            return py::bytes(reinterpret_cast<const char*>(payload.data()), payload.size());
+        });
     py::class_<HostStore>(module, "HostStore")
         .def(py::init<std::size_t>(), py::arg("capacity_bytes"))
         .def("put",
@@ -56,6 +79,28 @@ PYBIND11_MODULE(_kvdepot, module) {
                  }
                  return store.put(key, std::move(payload));
              })
+        .def("put_buffer", [](HostStore& store, const BlockKey& key, py::buffer input) {
+            py::buffer_info info = input.request();
+            if (info.size <= 0 || info.itemsize <= 0) {
+                return store.put(key, {});
+            }
+            py::ssize_t expected_stride = info.itemsize;
+            for (py::ssize_t dimension = info.ndim; dimension-- > 0;) {
+                if (info.shape[static_cast<std::size_t>(dimension)] > 1 &&
+                    info.strides[static_cast<std::size_t>(dimension)] != expected_stride) {
+                    throw std::invalid_argument("Payload buffer must be C-contiguous");
+                }
+                expected_stride *= info.shape[static_cast<std::size_t>(dimension)];
+            }
+            if (info.ndim == 0) {
+                throw std::invalid_argument("Payload buffer must be C-contiguous");
+            }
+            const auto byte_count = static_cast<std::size_t>(info.size) *
+                                   static_cast<std::size_t>(info.itemsize);
+            ByteBuffer payload(byte_count);
+            std::memcpy(payload.data(), info.ptr, byte_count);
+            return store.put(key, std::move(payload));
+        })
         .def("get",
              [](HostStore& store, const BlockKey& key) -> py::object {
                  auto payload = store.get(key);
@@ -64,6 +109,13 @@ PYBIND11_MODULE(_kvdepot, module) {
                  }
                  return py::bytes(reinterpret_cast<const char*>(payload->data()), payload->size());
              })
+        .def("get_view", [](HostStore& store, const BlockKey& key) -> py::object {
+            auto payload = store.get(key);
+            if (!payload) {
+                return py::none();
+            }
+            return py::cast(std::make_unique<OwnedPayload>(std::move(*payload)));
+        })
         .def("contains", &HostStore::contains)
         .def("erase", &HostStore::erase)
         .def("clear", &HostStore::clear)

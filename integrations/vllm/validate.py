@@ -89,6 +89,10 @@ def validate_reports(reports):
         "cold": 0, "repeat": 0, "partial_seed": 16, "gpu_plus_host": 32,
         "host_fallback": 48, "shared": 32, "aligned": 0, "miss": 0,
     }
+    expected_eviction_host_tokens = {
+        "cold": 0, "repeat": 0, "partial_seed": 16, "gpu_plus_host": 0,
+        "host_fallback": 32, "shared": 0, "aligned": 0, "miss": 0,
+    }
     for mode in ("connector", "eviction"):
         for reference, actual in zip(baseline, reports[mode]["requests"], strict=True):
             if (reference["prompt_token_ids"] != actual["prompt_token_ids"]
@@ -101,7 +105,11 @@ def validate_reports(reports):
             # Logical per-layer [B,H,N,2D] FP16 layout.
             bytes_per_token = sum(layer["shape"][1] * layer["shape"][3] * 2
                                   for layer in after["layout"].values())
-            expected_host = expected_host_tokens[actual["name"]] if mode == "connector" else 0
+            expected_host = (
+                expected_host_tokens[actual["name"]]
+                if mode == "connector"
+                else expected_eviction_host_tokens[actual["name"]]
+            )
             gpu_tokens = after["gpu_prefix_tokens"] - before["gpu_prefix_tokens"]
             expected_gpu = expected_gpu_tokens[actual["name"]]
             if (restored != expected_host * bytes_per_token or verified != restored
