@@ -1,5 +1,6 @@
 #include "kvdepot/types.hpp"
 
+#include <functional>
 #include <limits>
 
 namespace kvdepot {
@@ -27,6 +28,18 @@ void hash_tokens(std::uint64_t& hash, const std::vector<std::int32_t>& tokens) n
     }
 }
 
+std::uint64_t mix_hash(std::uint64_t value) noexcept {
+    value ^= value >> 30;
+    value *= UINT64_C(0xbf58476d1ce4e5b9);
+    value ^= value >> 27;
+    value *= UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31);
+}
+
+void combine_hash(std::uint64_t& hash, std::uint64_t value) noexcept {
+    hash = mix_hash(hash ^ (mix_hash(value) + UINT64_C(0x9e3779b97f4a7c15)));
+}
+
 }  // namespace
 
 bool CacheConfig::is_valid() const noexcept {
@@ -51,7 +64,28 @@ bool operator==(const BlockKey& left, const BlockKey& right) noexcept {
 }
 
 std::size_t BlockKeyHash::operator()(const BlockKey& key) const noexcept {
-    return static_cast<std::size_t>(override_hash ? override_hash(key) : stable_block_hash(key));
+    if (override_hash) {
+        return static_cast<std::size_t>(override_hash(key));
+    }
+
+    // This hash is only for the in-memory index. Keep stable_block_hash()
+    // separate for callers that need a reproducible fingerprint.
+    std::uint64_t hash = static_cast<std::uint64_t>(std::hash<std::string>{}(key.model_id));
+    combine_hash(hash, static_cast<std::uint64_t>(key.dtype));
+    combine_hash(hash, key.num_kv_heads);
+    combine_hash(hash, key.head_dim);
+    combine_hash(hash, key.block_tokens);
+    combine_hash(hash, key.layer_index);
+    combine_hash(hash, key.token_start);
+    combine_hash(hash, key.tokens.size());
+    for (const auto token : key.tokens) {
+        combine_hash(hash, static_cast<std::uint32_t>(token));
+    }
+    combine_hash(hash, key.prefix_tokens.size());
+    for (const auto token : key.prefix_tokens) {
+        combine_hash(hash, static_cast<std::uint32_t>(token));
+    }
+    return static_cast<std::size_t>(hash);
 }
 
 std::uint64_t stable_block_hash(const BlockKey& key) noexcept {

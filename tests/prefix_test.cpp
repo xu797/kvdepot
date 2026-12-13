@@ -176,9 +176,10 @@ void test_stable_hash() {
     const auto key = keys_for(prompt)[3];
     require(kvdepot::stable_block_hash(key) == UINT64_C(0x3a9b9e5db518fc2e),
             "Stable encoding/hash changed unexpectedly");
-    require(
-        kvdepot::BlockKeyHash{}(key) == static_cast<std::size_t>(kvdepot::stable_block_hash(key)),
-        "Default store index must use the stable hash");
+    const auto other_key = keys_for(prompt)[4];
+    const kvdepot::BlockKeyHash fast_hash;
+    require(fast_hash(key) == fast_hash(key), "Fast index hash must be deterministic");
+    require(fast_hash(key) != fast_hash(other_key), "Distinct test keys should hash differently");
 }
 
 void test_planning_does_not_touch_lru() {
