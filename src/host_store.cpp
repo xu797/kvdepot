@@ -1,6 +1,6 @@
 #include "kvdepot/host_store.hpp"
 
-#include <algorithm>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -129,7 +129,7 @@ std::size_t HostStore::copy_to(const BlockKey& key,
     if (destination.size() < payload.size()) {
         throw std::invalid_argument("Destination buffer is smaller than the cached payload");
     }
-    std::copy(payload.begin(), payload.end(), destination.begin());
+    std::memcpy(destination.data(), payload.data(), payload.size());
     state.entries.splice(state.entries.begin(), state.entries, found->second);
     state.record_lookup(true);
     add_counter(state.counters.bytes_read, payload.size());

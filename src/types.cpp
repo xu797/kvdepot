@@ -81,9 +81,18 @@ std::size_t BlockKeyHash::operator()(const BlockKey& key) const noexcept {
     for (const auto token : key.tokens) {
         combine_hash(hash, static_cast<std::uint32_t>(token));
     }
+    // Sampling the prefix keeps lookup cost bounded while distinguishing
+    // common keys that share the same current block. operator== still compares
+    // every prefix token, so sampling can only add collisions, never false hits.
     combine_hash(hash, key.prefix_tokens.size());
-    for (const auto token : key.prefix_tokens) {
-        combine_hash(hash, static_cast<std::uint32_t>(token));
+    constexpr std::size_t prefix_sample_stride = 16;
+    for (std::size_t index = 0; index < key.prefix_tokens.size();
+         index += prefix_sample_stride) {
+        combine_hash(hash, static_cast<std::uint32_t>(key.prefix_tokens[index]));
+    }
+    if (!key.prefix_tokens.empty() &&
+        (key.prefix_tokens.size() - 1) % prefix_sample_stride != 0) {
+        combine_hash(hash, static_cast<std::uint32_t>(key.prefix_tokens.back()));
     }
     return static_cast<std::size_t>(hash);
 }
