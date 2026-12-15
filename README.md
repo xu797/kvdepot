@@ -5,7 +5,7 @@
 <h1 align="center">kvdepot</h1>
 
 <p align="center">
-  A small, educational C++ KV cache store for LLM inference.
+  A small C++ KV cache store for LLM inference.
 </p>
 
 <p align="center">
