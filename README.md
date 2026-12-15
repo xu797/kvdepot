@@ -1,4 +1,20 @@
-# kvdepot
+<p align="center">
+  <img src="assets/kvdepot-icon.svg" alt="kvdepot icon" width="128" height="128">
+</p>
+
+<h1 align="center">kvdepot</h1>
+
+<p align="center">
+  A small, educational C++ KV cache store for LLM inference.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-2f6feb.svg"></a>
+  <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C.svg?logo=cplusplus&logoColor=white">
+  <img alt="Optional CUDA" src="https://img.shields.io/badge/CUDA-optional-76B900.svg?logo=nvidia&logoColor=white">
+</p>
+
+---
 
 `kvdepot` is an educational C++ project for storing and reusing LLM KV cache data. It provides a small, testable CPU store, optional CUDA transfers, and an experimental vLLM adapter for a single GPU.
 
@@ -59,7 +75,7 @@ Formatting checks use `clang-format-18`:
 
 ```bash
 find include src cuda tests examples benchmarks bindings -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
-  | xargs -0 clang-format-18 --dry-run --Werror
+  | xargs -0 clang-format -i
 ```
 
 ## Documentation
@@ -132,3 +148,7 @@ ctest --preset cuda-release
 The default workload saves 512 KiB and restores 256 KiB for a shared prefix of 64 tokens, leaving 67 tokens uncached. One complete warmup precedes three measured rounds. Results include hardware, CUDA versions, block shape, capacity, timings, checksums, and verification that the uncached suffix was not overwritten.
 
 Use `--help` for workload options, `--reuse-blocks 8 --suffix-tokens 0` for a full hit, or `--reuse-blocks 0` for a total miss. Timings cover completed API operations, including host copies and bookkeeping; synthetic prefill does not represent model inference or inference speedup. See the [measurement guide](docs/lifecycle.md) for precise timing boundaries and reproducible commands.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
