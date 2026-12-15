@@ -38,6 +38,19 @@ std::optional<std::vector<BlockKey>> make_block_keys(const CacheConfig& config,
     return keys;
 }
 
+std::optional<std::vector<BlockKey>> make_block_group_keys(const CacheConfig& config,
+                                                           std::span<const std::int32_t> tokens) {
+    if (!config.is_valid()) {
+        return std::nullopt;
+    }
+    std::vector<BlockKey> keys;
+    for (std::size_t start = 0; tokens.size() - start >= config.block_tokens;
+         start += config.block_tokens) {
+        keys.push_back(make_key(config, tokens, start, 0));
+    }
+    return keys;
+}
+
 std::optional<PrefixPlan> plan_prefix(const HostStore& store, const CacheConfig& config,
                                       std::span<const std::int32_t> tokens) {
     if (!config.is_valid()) {

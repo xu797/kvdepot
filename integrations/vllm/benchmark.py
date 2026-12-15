@@ -83,7 +83,7 @@ def run_baseline(model, repeats, target_tokens):
     }
 
 
-def run_connector(model, repeats, target_tokens):
+def run_connector(model, repeats, target_tokens, verify_restores):
     prepare_runtime()
     import torch
     from vllm import LLM, SamplingParams
@@ -100,7 +100,7 @@ def run_connector(model, repeats, target_tokens):
         "kv_role": "kv_both",
         "kv_connector_extra_config": {
             "capacity_bytes": 64 * 1024 * 1024,
-            "verify_restores": False,
+            "verify_restores": verify_restores,
         },
     }
     llm = LLM(**config)
@@ -125,6 +125,7 @@ def run_connector(model, repeats, target_tokens):
         ttft_samples = []
         gpu_tokens = 0
         host_bytes = 0
+        verified_bytes = 0
         load_ns = 0
         phase_ns = {}
         for _ in range(repeats):
@@ -137,6 +138,7 @@ def run_connector(model, repeats, target_tokens):
             after = snapshot(llm)
             gpu_tokens += after["gpu_prefix_tokens"] - before["gpu_prefix_tokens"]
             host_bytes += after["restored_bytes"] - before["restored_bytes"]
+            verified_bytes += after["verified_bytes"] - before["verified_bytes"]
             load_ns += after["load_wall_ns"] - before["load_wall_ns"]
             for phase, value in after["load_phase_ns"].items():
                 phase_ns[phase] = phase_ns.get(phase, 0) + value - before["load_phase_ns"][phase]
@@ -146,6 +148,8 @@ def run_connector(model, repeats, target_tokens):
                            * head_dim * 2)
         if host_bytes != expected_host * bytes_per_token * repeats:
             raise RuntimeError(f"{name}: unexpected host bytes {host_bytes}")
+        if verify_restores and verified_bytes != expected_host * bytes_per_token * repeats:
+            raise RuntimeError(f"{name}: unexpected verified bytes {verified_bytes}")
         results.append({
             "mode": name,
             "latency": summarize(samples),
@@ -154,6 +158,7 @@ def run_connector(model, repeats, target_tokens):
             "samples_ms": samples,
             "gpu_cached_tokens": gpu_tokens,
             "host_restored_bytes": host_bytes,
+            "verified_bytes": verified_bytes,
             "load_prepare_enqueue_wall_ms": load_ns / 1_000_000.0,
             "load_phases_ms": {
                 phase: value / 1_000_000.0 for phase, value in phase_ns.items()
@@ -180,15 +185,16 @@ def run_connector(model, repeats, target_tokens):
         "prompt_tokens": len(tokens),
         "cacheable_prefix_tokens": cacheable_tokens,
         "max_output_tokens": 1,
+        "verify_restores": verify_restores,
         "block_bytes": block_bytes,
         "population": population,
         "scenarios": results,
     }
 
 
-def run_child(model, mode, repeats, target_tokens, output):
+def run_child(model, mode, repeats, target_tokens, verify_restores, output):
     report = (run_baseline(model, repeats, target_tokens) if mode == "baseline"
-              else run_connector(model, repeats, target_tokens))
+              else run_connector(model, repeats, target_tokens, verify_restores))
     report["vllm"] = importlib.metadata.version("vllm")
     output.write_text(json.dumps(report, indent=2) + "\n")
 
@@ -198,6 +204,8 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--prompt-tokens", type=int, default=53)
+    parser.add_argument("--verify-restores", action="store_true",
+                        help="Compare every restored Host KV byte on the GPU; not for timing")
     parser.add_argument("--output-dir", type=Path, default=Path("build/vllm/benchmark"))
     parser.add_argument("--run", choices=("baseline", "connector"), help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -210,7 +218,7 @@ def main():
         parser.error("--model must contain a local config.json")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if args.run:
-        run_child(model, args.run, args.repeats, args.prompt_tokens,
+        run_child(model, args.run, args.repeats, args.prompt_tokens, args.verify_restores,
                   args.output_dir / f"{args.run}.json")
         return
     reports = {}
@@ -222,12 +230,14 @@ def main():
                 sys.executable, str(Path(__file__).resolve()), "--model", str(model),
                 "--repeats", str(args.repeats), "--prompt-tokens", str(args.prompt_tokens), "--output-dir",
                 str(args.output_dir.resolve()), "--run", mode,
+                *(["--verify-restores"] if args.verify_restores else []),
             ], stdout=stream, stderr=subprocess.STDOUT)
         if result.returncode:
             raise RuntimeError(f"{mode} failed; see {log}")
         reports[mode] = json.loads((args.output_dir / f"{mode}.json").read_text())
     report = {
         "validation": "passed",
+        "performance_measurement": not args.verify_restores,
         "measurement": "llm.generate wall time; engine startup and cache resets excluded",
         "baseline": reports["baseline"],
         "connector": reports["connector"],

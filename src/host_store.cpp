@@ -21,17 +21,23 @@ void add_counter(std::uint64_t& counter, std::uint64_t amount = 1) noexcept {
 }  // namespace
 
 struct HostStore::Impl {
+    struct Entry;
+    using EntryList = std::list<Entry>;
+
+    struct Group {
+        std::vector<EntryList::iterator> members;
+    };
+
     struct Entry {
         BlockKey key;
         std::shared_ptr<const ByteBuffer> storage;
-        std::shared_ptr<const std::size_t> group;
+        std::shared_ptr<const Group> group;
         const std::byte* payload_data = nullptr;
         std::size_t offset = 0;
         std::size_t size = 0;
 
         [[nodiscard]] const std::byte* data() const noexcept { return payload_data + offset; }
     };
-    using EntryList = std::list<Entry>;
 
     explicit Impl(std::size_t capacity, BlockKeyHash hash)
         : capacity_bytes(capacity), index(0, hash) {}
@@ -46,14 +52,10 @@ struct HostStore::Impl {
         while (bytes_used > capacity_bytes - incoming_bytes) {
             const auto oldest = std::prev(entries.end());
             const auto group = oldest->group;
-            for (auto entry = entries.begin(); entry != entries.end();) {
-                if (entry->group != group) {
-                    ++entry;
-                    continue;
-                }
-                const auto removed_bytes = entry->size;
-                index.erase(entry->key);
-                entry = entries.erase(entry);
+            for (const auto member : group->members) {
+                const auto removed_bytes = member->size;
+                index.erase(member->key);
+                entries.erase(member);
                 bytes_used -= removed_bytes;
                 add_counter(counters.evictions);
                 add_counter(counters.bytes_evicted, removed_bytes);
@@ -90,16 +92,18 @@ PutStatus HostStore::put(BlockKey key, ByteBuffer payload) {
 
     const auto incoming_bytes = payload.size();
     auto storage = std::make_shared<const ByteBuffer>(std::move(payload));
-    auto group = std::make_shared<const std::size_t>(1);
+    auto group = std::make_shared<Impl::Group>();
+    group->members.reserve(1);
     const auto existing = state.index.find(key);
     const bool replaced = existing != state.index.end();
     if (replaced) {
-        if (*existing->second->group > 1) {
+        if (existing->second->group->members.size() > 1) {
             throw std::invalid_argument(
                 "Cannot replace one payload in a shared group; erase the group first");
         }
         // All potentially throwing work (argument copies) already completed.
         const auto entry = existing->second;
+        group->members.push_back(entry);
         state.bytes_used -= entry->size;
         entry->storage = std::move(storage);
         entry->group = std::move(group);
@@ -111,11 +115,13 @@ PutStatus HostStore::put(BlockKey key, ByteBuffer payload) {
         // Allocate both nodes before evicting. Roll back the list node if the
         // index allocation fails, leaving payloads, LRU and counters untouched.
         const auto* payload_data = storage->data();
-        state.entries.push_front(Impl::Entry{std::move(key), std::move(storage), std::move(group),
+        state.entries.push_front(Impl::Entry{std::move(key), std::move(storage), group,
                                              payload_data, 0, incoming_bytes});
         try {
+            group->members.push_back(state.entries.begin());
             state.index.emplace(state.entries.front().key, state.entries.begin());
         } catch (...) {
+            group->members.clear();
             state.entries.pop_front();
             throw;
         }
@@ -179,12 +185,14 @@ std::vector<PutStatus> HostStore::put_many(std::vector<BlockKey> keys,
         }
     }
     std::vector<PutStatus> statuses(keys.size(), PutStatus::inserted);
-    std::vector<std::shared_ptr<const std::size_t>> groups;
+    std::vector<std::shared_ptr<Impl::Group>> groups;
     std::vector<std::shared_ptr<const ByteBuffer>> storages;
     groups.reserve(keys.size() / group_entries);
     storages.reserve(keys.size() / group_entries);
     for (std::size_t index = 0; index < keys.size() / group_entries; ++index) {
-        groups.push_back(std::make_shared<const std::size_t>(group_entries));
+        auto group = std::make_shared<Impl::Group>();
+        group->members.reserve(group_entries);
+        groups.push_back(std::move(group));
         ByteBuffer group_storage(group_entries * payload_bytes);
         for (std::size_t member = 0; member < group_entries; ++member) {
             const auto key_index = index * group_entries + member;
@@ -202,6 +210,7 @@ std::vector<PutStatus> HostStore::put_many(std::vector<BlockKey> keys,
                             groups[index / group_entries], storages[index / group_entries]->data(),
                             (index % group_entries) * payload_bytes, payload_bytes});
             entry_added = true;
+            groups[index / group_entries]->members.push_back(state.entries.begin());
             const auto [_, was_inserted] =
                 state.index.emplace(state.entries.front().key, state.entries.begin());
             if (!was_inserted) {
@@ -209,10 +218,12 @@ std::vector<PutStatus> HostStore::put_many(std::vector<BlockKey> keys,
             }
         } catch (...) {
             if (entry_added) {
+                groups[index / group_entries]->members.pop_back();
                 state.entries.pop_front();
             }
             while (inserted > 0) {
                 --inserted;
+                groups[inserted / group_entries]->members.pop_back();
                 state.index.erase(state.entries.front().key);
                 state.entries.pop_front();
             }
@@ -226,6 +237,57 @@ std::vector<PutStatus> HostStore::put_many(std::vector<BlockKey> keys,
     add_counter(state.counters.inserts, keys.size());
     add_counter(state.counters.bytes_written, total_bytes);
     return statuses;
+}
+
+std::vector<std::size_t> HostStore::copy_groups_to(const std::vector<BlockKey>& first_keys,
+                                                   std::span<std::byte> destination,
+                                                   std::size_t bytes_per_member,
+                                                   std::size_t group_entries) {
+    if (bytes_per_member == 0 || group_entries == 0 ||
+        group_entries > std::numeric_limits<std::size_t>::max() / bytes_per_member) {
+        throw std::invalid_argument("Invalid shared-group payload geometry");
+    }
+    const auto group_bytes = bytes_per_member * group_entries;
+    if (!first_keys.empty() &&
+        first_keys.size() > std::numeric_limits<std::size_t>::max() / group_bytes) {
+        throw std::invalid_argument("Shared-group batch size overflows");
+    }
+    const auto required_bytes = first_keys.size() * group_bytes;
+    if (destination.size() < required_bytes) {
+        throw std::invalid_argument("Destination buffer is smaller than the group batch");
+    }
+
+    auto& state = *impl_;
+    std::vector<std::size_t> copied(first_keys.size(), 0);
+    const auto group_count = first_keys.size();
+    for (std::size_t group_index = 0; group_index < group_count; ++group_index) {
+        const auto found = state.index.find(first_keys[group_index]);
+        if (found == state.index.end()) {
+            add_counter(state.counters.lookups, group_entries);
+            add_counter(state.counters.misses, group_entries);
+            continue;
+        }
+
+        const auto entry = found->second;
+        if (!entry->group || entry->group->members.size() != group_entries || entry->offset != 0 ||
+            entry->size != bytes_per_member || entry->storage->size() != group_bytes) {
+            throw std::invalid_argument("Key does not identify member zero of a matching group");
+        }
+        for (std::size_t member = 0; member < group_entries; ++member) {
+            const auto* source = entry->storage->data() + member * bytes_per_member;
+            auto* target =
+                destination.data() + (member * group_count + group_index) * bytes_per_member;
+            std::memcpy(target, source, bytes_per_member);
+        }
+        for (const auto member : entry->group->members) {
+            state.entries.splice(state.entries.begin(), state.entries, member);
+        }
+        add_counter(state.counters.lookups, group_entries);
+        add_counter(state.counters.hits, group_entries);
+        add_counter(state.counters.bytes_read, group_bytes);
+        copied[group_index] = group_bytes;
+    }
+    return copied;
 }
 
 std::optional<ByteBuffer> HostStore::get(const BlockKey& key) {
@@ -269,6 +331,16 @@ bool HostStore::contains(const BlockKey& key) const noexcept {
     return hit;
 }
 
+bool HostStore::contains_group(const BlockKey& first_key,
+                               std::size_t group_entries) const noexcept {
+    const auto found = impl_->index.find(first_key);
+    const bool hit = found != impl_->index.end() && found->second->group &&
+                     found->second->group->members.size() == group_entries &&
+                     found->second->offset == 0;
+    impl_->record_lookup(hit);
+    return hit;
+}
+
 bool HostStore::erase(const BlockKey& key) noexcept {
     auto& state = *impl_;
     const auto found = state.index.find(key);
@@ -277,14 +349,10 @@ bool HostStore::erase(const BlockKey& key) noexcept {
     }
 
     const auto group = found->second->group;
-    for (auto entry = state.entries.begin(); entry != state.entries.end();) {
-        if (entry->group != group) {
-            ++entry;
-            continue;
-        }
-        state.bytes_used -= entry->size;
-        state.index.erase(entry->key);
-        entry = state.entries.erase(entry);
+    for (const auto member : group->members) {
+        state.bytes_used -= member->size;
+        state.index.erase(member->key);
+        state.entries.erase(member);
     }
     return true;
 }

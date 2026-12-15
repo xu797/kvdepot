@@ -23,6 +23,10 @@ struct PrefixPlan {
 [[nodiscard]] std::optional<std::vector<BlockKey>> make_block_keys(
     const CacheConfig& config, std::span<const std::int32_t> tokens);
 
+// Build one layer-zero key per complete block for a shared all-layer payload.
+[[nodiscard]] std::optional<std::vector<BlockKey>> make_block_group_keys(
+    const CacheConfig& config, std::span<const std::int32_t> tokens);
+
 // Stop at the first block missing any layer. A partial tail is always uncached.
 // Planning does not copy payloads, refresh LRU, or reserve entries against eviction.
 // It records contains() queries in store statistics, even if planning later throws.

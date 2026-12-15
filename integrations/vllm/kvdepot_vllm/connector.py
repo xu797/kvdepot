@@ -1,8 +1,8 @@
-"""Synchronous, single-request KV reuse for vLLM 0.35.0.
+"""Batched KV reuse for vLLM 0.35.0.
 
-The worker owns the only payload store. The scheduler receives an inventory
-after each completed step. Synchronous scheduling plus loads-before-saves
-keeps that inventory valid until the next load; no background eviction exists.
+The worker owns the only payload store. Complete prompt prefills in one step
+share a low-priority H2D stream, while each prefill keeps its staging storage
+alive until its layer events complete.
 """
 
 from dataclasses import dataclass, field
@@ -62,13 +62,18 @@ class KvDepotConnector(KVConnectorBase_V1):
         self.pending_loads = {}
         self.gpu_caches = {}
         self.pinned_staging = None
+        self.active_staging = []
         self.load_stream = None
-        self.load_events = {}
+        self.load_events = []
         self.cache = None
         self.saved_bytes = 0
         self.restored_bytes = 0
         self.verified_bytes = 0
         self.gpu_prefix_tokens = 0
+        self.prefill_requests = 0
+        self.prefill_steps = 0
+        self.max_prefills_per_step = 0
+        self.prefill_batch_sizes = {}
         self.load_wall_ns = 0
         self.load_phase_ns = {
             "key_build": 0,
@@ -119,11 +124,11 @@ class KvDepotConnector(KVConnectorBase_V1):
         )):
             raise ValueError("KvDepotConnector requires a single GPU worker")
         scheduler = config.scheduler_config
-        if (scheduler.max_num_seqs != 1 or scheduler.async_scheduling
+        if (scheduler.max_num_seqs < 1 or scheduler.async_scheduling
                 or scheduler.enable_chunked_prefill
                 or not scheduler.disable_hybrid_kv_cache_manager):
             raise ValueError(
-                "Require max_num_seqs=1, async_scheduling=False, "
+                "Require max_num_seqs>=1, async_scheduling=False, "
                 "enable_chunked_prefill=False, disable_hybrid_kv_cache_manager=True"
             )
         model = config.model_config
@@ -204,8 +209,6 @@ class KvDepotConnector(KVConnectorBase_V1):
             meta.prefills.append(Prefill(
                 list(tokens), list(request.block_ids[0]), local_tokens, load_tokens
             ))
-        if len(meta.prefills) > 1:
-            raise RuntimeError("Only one prefill per step is supported")
         return meta
 
     def update_connector_output(self, connector_output):
@@ -228,12 +231,17 @@ class KvDepotConnector(KVConnectorBase_V1):
             self.restored_bytes = 0
             self.verified_bytes = 0
             self.gpu_prefix_tokens = 0
+            self.prefill_requests = 0
+            self.prefill_steps = 0
+            self.max_prefills_per_step = 0
+            self.prefill_batch_sizes.clear()
             self.load_wall_ns = 0
             for phase in self.load_phase_ns:
                 self.load_phase_ns[phase] = 0
             self.load_device_events.clear()
             self.save_wall_ns = 0
             self.load_events.clear()
+            self.active_staging.clear()
         self.inventory.clear()
         self.pending_loads.clear()
         return True
@@ -274,6 +282,16 @@ class KvDepotConnector(KVConnectorBase_V1):
             self.pinned_staging = torch.empty(size, dtype=torch.uint8, pin_memory=True)
         return self.pinned_staging[:size]
 
+    def _release_completed_loads(self, force=False):
+        if not self.load_events:
+            return
+        if force:
+            self.load_stream.synchronize()
+        elif not all(event.query() for events in self.load_events for event in events.values()):
+            return
+        self.load_events.clear()
+        self.active_staging.clear()
+
     @staticmethod
     def _block_runs(blocks):
         """Group adjacent scheduler block IDs so each run can use one copy."""
@@ -291,6 +309,17 @@ class KvDepotConnector(KVConnectorBase_V1):
         started_ns = time.perf_counter_ns()
         meta = self._get_connector_metadata()
         try:
+            self._release_completed_loads()
+            if meta.prefills:
+                self.prefill_steps += 1
+                self.prefill_requests += len(meta.prefills)
+                self.max_prefills_per_step = max(
+                    self.max_prefills_per_step, len(meta.prefills)
+                )
+                batch_size = len(meta.prefills)
+                self.prefill_batch_sizes[batch_size] = (
+                    self.prefill_batch_sizes.get(batch_size, 0) + 1
+                )
             for prefill in meta.prefills:
                 self.gpu_prefix_tokens += prefill.local_tokens
                 if prefill.load_tokens == 0:
@@ -299,33 +328,28 @@ class KvDepotConnector(KVConnectorBase_V1):
                 block_bytes = (len(self.layer_names) * 2 * self.cache.config.num_kv_heads
                                * self.cache.config.head_dim * self.block_size * 2)
                 num_blocks = prefill.load_tokens // self.block_size
-                staging = self._staging_buffer(num_blocks * block_bytes)
+                staging = torch.empty(num_blocks * block_bytes, dtype=torch.uint8, pin_memory=True)
+                self.active_staging.append(staging)
                 phase_started_ns = time.perf_counter_ns()
-                keys = self.cache.keys(prefill.tokens[:external_end])
+                keys = self.cache.group_keys(prefill.tokens[:external_end])
                 first_block = prefill.local_tokens // self.block_size
                 blocks = []
                 for index in range(first_block, external_end // self.block_size):
                     block_id = prefill.block_ids[index]
                     if not 0 <= block_id < self._kv_cache_config.num_blocks:
                         raise RuntimeError("Invalid GPU block ID")
-                    key_start = index * len(self.layer_names)
-                    blocks.append((index, block_id,
-                                   keys[key_start:key_start + len(self.layer_names)]))
+                    blocks.append((index, block_id, keys[index]))
                 self.load_phase_ns["key_build"] += time.perf_counter_ns() - phase_started_ns
                 layer_bytes = (2 * self.cache.config.num_kv_heads
                                * self.cache.config.head_dim * self.block_size * 2)
-                restore_keys = [
-                    block_keys[layer_index]
-                    for layer_index in range(len(self.layer_names))
-                    for _, _, block_keys in blocks
-                ]
+                restore_keys = [block_key for _, _, block_key in blocks]
 
                 phase_started_ns = time.perf_counter_ns()
-                copied = self.cache.copy_many_to(restore_keys, staging, layer_bytes)
+                copied = self.cache.copy_groups_to(restore_keys, staging, layer_bytes)
                 self.load_phase_ns["host_copy"] += time.perf_counter_ns() - phase_started_ns
                 self.restored_bytes += sum(copied)
 
-                self.load_events = {}
+                events = {}
                 h2d_start = torch.cuda.Event(enable_timing=True)
                 h2d_end = torch.cuda.Event(enable_timing=True)
                 phase_started_ns = time.perf_counter_ns()
@@ -344,9 +368,10 @@ class KvDepotConnector(KVConnectorBase_V1):
                             target.copy_(source.reshape(target.shape), non_blocking=True)
                         event = torch.cuda.Event()
                         event.record(self.load_stream)
-                        self.load_events[name] = event
+                        events[name] = event
                     h2d_end.record(self.load_stream)
                 self.load_phase_ns["h2d_enqueue"] += time.perf_counter_ns() - phase_started_ns
+                self.load_events.append(events)
                 self.load_device_events.append((h2d_start, h2d_end))
 
                 if self.verify_restores:
@@ -367,10 +392,12 @@ class KvDepotConnector(KVConnectorBase_V1):
             self.load_wall_ns += time.perf_counter_ns() - started_ns
 
     def wait_for_layer_load(self, layer_name):
-        event = self.load_events.get(layer_name)
-        if event is not None:
-            device = self.gpu_caches[layer_name].device
-            torch.cuda.current_stream(device).wait_event(event)
+        device = self.gpu_caches[layer_name].device
+        current = torch.cuda.current_stream(device)
+        for events in self.load_events:
+            event = events.get(layer_name)
+            if event is not None:
+                current.wait_event(event)
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
         pass  # Save complete blocks after forward, using registered tensor views.
@@ -390,7 +417,7 @@ class KvDepotConnector(KVConnectorBase_V1):
                     (index, block_id, keys)
                     for index, block_id, keys in self._blocks(prefill, 0,
                                                                len(prefill.tokens))
-                    if not all(self.cache.store.contains(key) for key in keys)
+                    if not self.cache.store.contains_group(keys[0], len(self.layer_names))
                 ]
                 blocks_per_batch = self.capacity // block_bytes
                 if blocks and blocks_per_batch == 0:
@@ -415,7 +442,7 @@ class KvDepotConnector(KVConnectorBase_V1):
                                 layer_index
                             ] = offset
                     torch.cuda.synchronize(next(iter(self.gpu_caches.values())).device)
-                    self.load_events.clear()
+                    self._release_completed_loads(force=True)
                     prefixes = [prefill.tokens[:(index + 1) * self.block_size]
                                 for index, _, _ in batch]
                     keys = [key for _, _, block_keys in batch for key in block_keys]
@@ -442,6 +469,10 @@ class KvDepotConnector(KVConnectorBase_V1):
             "restored_bytes": self.restored_bytes,
             "verified_bytes": self.verified_bytes,
             "gpu_prefix_tokens": self.gpu_prefix_tokens,
+            "prefill_requests": self.prefill_requests,
+            "prefill_steps": self.prefill_steps,
+            "max_prefills_per_step": self.max_prefills_per_step,
+            "prefill_batch_sizes": dict(self.prefill_batch_sizes),
             "load_wall_ns": self.load_wall_ns,
             "load_phase_ns": dict(self.load_phase_ns),
             "save_wall_ns": self.save_wall_ns,

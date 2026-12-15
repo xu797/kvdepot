@@ -24,12 +24,12 @@ def prepare_runtime():
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 
-def engine_config(model):
+def engine_config(model, max_num_seqs=1):
     return {
         "model": str(model),
         "dtype": "float16",
         "max_model_len": 512,
-        "max_num_seqs": 1,
+        "max_num_seqs": max_num_seqs,
         "gpu_memory_utilization": 0.35,
         "enforce_eager": True,
         "enable_prefix_caching": True,

@@ -2,7 +2,7 @@
 
 完整的优化历程、指标对比和瓶颈分析见[性能优化分析报告](vllm-performance-report.md)。
 
-正确性验证和性能测量分开进行。`validate.py` 开启逐字节恢复校验，适合发现错误；`benchmark.py` 关闭恢复校验，测量当前同步实现的真实请求开销。
+正确性验证和性能测量分开进行。`validate.py` 默认开启逐字节恢复校验，适合发现错误；`benchmark.py` 默认关闭恢复校验，测量当前同步实现的请求开销。对长 prompt 的恢复布局做正确性检查时，可以给基准加 `--verify-restores`；该模式会在 GPU 上比对恢复前后的每个 KV 字节，会明显增加耗时，结果只用于验证。
 
 ## 测量命令
 
@@ -26,6 +26,17 @@ export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm${PYTHONPATH:+:$PYTHO
 
 结果写入 `build/vllm/benchmark/summary.json`，每个引擎的完整日志写入同目录的 `.log` 文件。`--repeats` 至少为 2；正式比较建议使用 10～30 次，并在同一机器、同一提交和相同系统负载下运行。
 
+例如对长 prompt 做两次逐字节恢复检查：
+
+```bash
+.venv/bin/python integrations/vllm/benchmark.py \
+  --model /absolute/path/to/Qwen2.5-0.5B-Instruct \
+  --prompt-tokens 2048 --repeats 2 --verify-restores \
+  --output-dir build/vllm/verify-2048
+```
+
+这组运行会将 `performance_measurement` 标记为 false。用来比较时延的正式运行不要传 `--verify-restores`。
+
 ## 四类时间
 
 脚本串行启动一个冷算基线引擎和一个分层缓存引擎。模型加载、CUDA 初始化、KV cache 分配、首次 warmup 和 GPU prefix cache 重置都在计时外。
@@ -42,6 +53,19 @@ export PYTHONPATH="$PWD/build/python:$PWD/integrations/vllm${PYTHONPATH:+:$PYTHO
 connector 还报告 `load_prepare_enqueue_wall_ms`，它覆盖 HostStore 查找、CPU staging 和提交异步 H2D 操作；实际 GPU 拷贝与等待发生在 layer event 上，不计入这个 CPU wall 字段。这个准备时间是请求时间的一部分，不能再与 wall time 相加。`host_restored_bytes` 和 `gpu_cached_tokens` 用来确认样本真的走了预期缓存层。
 
 `load_phases_ms` 进一步拆分恢复阶段：`key_build` 是 block key 构造，`host_copy` 是 HostStore 查找和写入 pinned staging，`h2d_enqueue` 是 CPU 侧提交 H2D，`h2d_device` 是 CUDA event 测得的设备执行时间。各项是累计值，覆盖该场景的全部重复请求。
+
+## 批量对照
+
+使用 `batch_benchmark.py` 对比冷算、vLLM 原生 GPU prefix 命中、connector GPU 命中和 Host 命中。脚本会按所有不同的完整 prompt block 计算 HostStore 容量；每个样本都会检查输出 token、GPU 命中 token 和 Host 恢复字节。`max_prefills_per_step` 与 `prefill_requests` 用来确认 connector 实际收到批量 prefill。
+
+```bash
+.venv/bin/python integrations/vllm/batch_benchmark.py \
+  --model /absolute/path/to/Qwen2.5-0.5B-Instruct \
+  --batch-size 4 --prompt-tokens 512 --repeats 20 \
+  --output-dir build/vllm/batch-benchmark-b4
+```
+
+每个 batch member 默认使用独立 prompt 前缀，以测每个请求都需要 Host 恢复的上界。用 `--shared-prefix-tokens 128` 可构造共享 128 token 前缀的请求组。`--verify-restores` 会强制每个 Host 命中逐字节 GPU 校验，适合正确性检查，不用于性能测量。该脚本当前关闭 async scheduling 和 chunked prefill；批量调用通过不代表 H2D 已经和另一个请求的 forward 重叠。
 
 首次填充缓存的请求单独报告在 `population` 中，包含保存字节、请求 wall time 和 connector `wait_for_save` 累计时间。它与后续命中样本分开，因为填充请求需要完整计算 prompt 并执行 D2H 保存。
 

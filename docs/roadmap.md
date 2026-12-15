@@ -77,7 +77,7 @@
 
 **实现说明：**固定 vLLM 0.35.0 和 uv/Python 3.11 环境，提供可选 CPU-only pybind11 绑定和外部 `KvDepotConnector`。worker 独占 C++ HostStore，将保存完成且未淘汰的全层 block 清单回传 scheduler；PyTorch 完成同步 GPU/CPU 搬运。限定单卡、单请求、FP16 Qwen2 和完整 prefill。开启 vLLM GPU prefix caching，由 scheduler 先查 GPU，本 connector 只返回超出 GPU 命中的 host token 数。在 RTX 3090 上验证 GPU 命中 48 token 且 host 无传输、GPU 命中 16 token 并由 host 补足 32 token、清空 GPU 后从 host 恢复 48 token；恢复内容逐字节一致，生成 token 与无 connector 对照一致。整块边界、全未命中和小容量淘汰场景也通过。此版本不包含异步传输优化或性能加速结论。安装、限制、设计及测试见 [vLLM 适配说明](vllm.md)。
 
-**性能进展：**新增可控性能回放，区分冷算、GPU 命中、Host 命中和 GPU+Host。已加入 C++ 直接 buffer 写入、复用 pinned staging、低优先级 CUDA stream、按 layer event 等待、批量 HostStore 接口、单个连续 staging buffer、按 layer 合并连续 GPU block 的 H2D 提交、HostStore 快速内存索引哈希、直接 `memcpy` 和每 block 共享 slab 保存布局。RTX 3090 的 512 token、20 次测量中，Host 命中中位数由独立 payload 的 23.41 ms 变为 slab 的 23.56 ms，HostStore CPU 读取没有改善；population 保存阶段从 35.24 ms 降到 25.22 ms。稳定指纹哈希保留，内存索引只抽样长前缀但碰撞时仍比较完整 key。GPU 正确性与淘汰场景通过。完整优化历程、指标表、测量口径和下一步计划见[性能优化分析报告](vllm-performance-report.md)，基准脚本和复现方法见 [vLLM 性能测量说明](vllm-benchmark.md)。下一步定位 HostStore 查找和 LRU 更新成本，再测量批量请求下的传输与 forward 重叠，之后引入真实数据集观察命中分布。
+**性能进展：**新增可控性能回放，区分冷算、GPU 命中、Host 命中和 GPU+Host。已加入 C++ 直接 buffer 写入、复用 pinned staging、低优先级 CUDA stream、按 layer event 等待、批量 HostStore 接口、单个连续 staging buffer、按 layer 合并连续 GPU block 的 H2D 提交、HostStore 快速内存索引哈希、常数级索引哈希、直接 `memcpy` 和每 block 共享 slab 保存布局。RTX 3090 的 512 token、20 次测量中，常数级索引哈希版本 Host 命中中位数为 20.74 ms，冷算为 15.15 ms，HostStore CPU 查找与拷贝累计 22.13 ms/20 次；相比早期约 55.49 ms，Host 命中降低约 63%。共享 slab 读取没有获益，但保存阶段改善。稳定指纹哈希保留，内存索引只抽样少量字段但碰撞时仍比较完整 key。GPU 正确性与淘汰场景通过。完整优化历程、指标表、测量口径和下一步计划见[性能优化分析报告](vllm-performance-report.md)，基准脚本和复现方法见 [vLLM 性能测量说明](vllm-benchmark.md)。下一步拆分完整 key equality 与 LRU 更新成本，再测量批量请求下的传输与 forward 重叠，之后引入真实数据集观察命中分布。
 
 ### 后续候选功能
 

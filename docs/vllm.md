@@ -110,7 +110,7 @@ CPU CI 通过 `uv sync --locked --only-group bindings` 只安装绑定测试依�
 
 只有 worker 创建 `HostStore` 并拥有 KV payload。scheduler 先由 vLLM 的 GPU prefix cache 查找本地命中，再把本地命中 token 数传给 connector；scheduler 持有的是 worker 回传的完整可用 host 前缀集合，绝不创建另一份 payload store 来推测命中。connector 只返回 host 前缀超出 GPU 命中的部分。worker 在每一步完成保存后，核对候选 block 的所有 layer key 是否仍在 C++ store，剔除被淘汰或缺层的块，再通过 `KVConnectorWorkerMetadata` 回传整个可用集合。
 
-本版仅同步调度，单步只有一个请求，并且先完成恢复、再执行 forward、最后保存；没有后台写入或淘汰。因此从调度决定到恢复期间，不存在另一请求修改 host 缓存的窗口。验证脚本使用 `reset_prefix_cache(reset_connector=False)` 清空 GPU 的逻辑 prefix cache，同时保留 HostStore，用来单独验证 host 回退。若恢复仍发现数据缺失或长度不对，直接使该步失败，不继续使用未初始化 KV。这些约束是正确性前提，不能只把 `max_num_seqs` 改大就用于并发推理。
+验证脚本仍使用单请求。connector 已允许一个 scheduler step 携带多个完整 prompt prefill，并为每个 prefill 分配独立 pinned staging；低优先级 CUDA stream 记录每个 layer 的 event，计算 stream 在使用对应 layer 前等待。批量请求和 HostStore 读取与 forward 的重叠尚未在 RTX 3090 上完成实测，不能仅把 `max_num_seqs` 改大后宣称获得吞吐收益。验证脚本使用 `reset_prefix_cache(reset_connector=False)` 清空 GPU 的逻辑 prefix cache，同时保留 HostStore，用来单独验证 host 回退。若恢复仍发现数据缺失或长度不对，直接使该步失败，不继续使用未初始化 KV。
 
 保存对象是 prefill 已完成的整块 prompt KV，不保存 decode 新生成的 token，也不保存不完整尾块。查找从首块开始，遇到缺口立即停止。即便整个 prompt 都命中，也至少留一个 token 计算 logits：48 token、block=16 的整块 prompt 最多复用 32 token；53 token 的 prompt 最多复用 48 token。
 
@@ -138,7 +138,7 @@ config["kv_transfer_config"] = {
 }
 ```
 
-不支持多 GPU、并发 batch、异步调度、chunked prefill、抢占恢复、混合/滑窗 attention、量化 KV、LoRA、推测解码、多模态、prompt embedding、cache salt、prompt logprobs 或请求级 KV 传输参数；遇到相应配置或请求会报错。GPU prefix cache 是 vLLM 管理的第一层，host cache 是 connector 管理的第二层；当前 host cache 仅在本引擎 worker 生命周期内存在，不跨进程共享、不落盘。诊断 RPC 扩展仅供验证脚本读取计数，不是服务接口。
+不支持多 GPU、异步调度、chunked prefill、抢占恢复、混合/滑窗 attention、量化 KV、LoRA、推测解码、多模态、prompt embedding、cache salt、prompt logprobs 或请求级 KV 传输参数；遇到相应配置或请求会报错。单 worker 下的多个完整 prefill 已接入，但批量 overlap 仍属实验路径，尚未形成性能结论。GPU prefix cache 是 vLLM 管理的第一层，host cache 是 connector 管理的第二层；当前 host cache 仅在本引擎 worker 生命周期内存在，不跨进程共享、不落盘。诊断 RPC 扩展仅供验证脚本读取计数，不是服务接口。
 
 ## 本机集成结果
 

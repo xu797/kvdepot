@@ -244,7 +244,30 @@ PYBIND11_MODULE(_kvdepot, module) {
                  }
                  return copied;
              })
+        .def("copy_groups_to_buffer",
+             [](HostStore& store, const std::vector<BlockKey>& first_keys, py::buffer output,
+                std::size_t bytes_per_member, std::size_t group_entries) {
+                 auto info = output.request();
+                 if (info.readonly || info.ndim == 0) {
+                     throw std::invalid_argument("Destination must be writable and contiguous");
+                 }
+                 py::ssize_t expected_stride = info.itemsize;
+                 for (py::ssize_t dimension = info.ndim; dimension-- > 0;) {
+                     if (info.shape[static_cast<std::size_t>(dimension)] > 1 &&
+                         info.strides[static_cast<std::size_t>(dimension)] != expected_stride) {
+                         throw std::invalid_argument("Destination buffer must be C-contiguous");
+                     }
+                     expected_stride *= info.shape[static_cast<std::size_t>(dimension)];
+                 }
+                 const auto output_bytes =
+                     static_cast<std::size_t>(info.size) * static_cast<std::size_t>(info.itemsize);
+                 return store.copy_groups_to(
+                     first_keys,
+                     std::span<std::byte>(static_cast<std::byte*>(info.ptr), output_bytes),
+                     bytes_per_member, group_entries);
+             })
         .def("contains", &HostStore::contains)
+        .def("contains_group", &HostStore::contains_group)
         .def("erase", &HostStore::erase)
         .def("clear", &HostStore::clear)
         .def_property_readonly("bytes_used", &HostStore::bytes_used)
@@ -267,6 +290,14 @@ PYBIND11_MODULE(_kvdepot, module) {
     module.def("make_block_keys",
                [](const CacheConfig& config, const std::vector<std::int32_t>& tokens) {
                    auto keys = make_block_keys(config, tokens);
+                   if (!keys) {
+                       throw std::invalid_argument("Invalid cache configuration");
+                   }
+                   return std::move(*keys);
+               });
+    module.def("make_block_group_keys",
+               [](const CacheConfig& config, const std::vector<std::int32_t>& tokens) {
+                   auto keys = make_block_group_keys(config, tokens);
                    if (!keys) {
                        throw std::invalid_argument("Invalid cache configuration");
                    }

@@ -66,6 +66,14 @@ class HostStore {
                                                   std::size_t payload_bytes,
                                                   std::size_t group_entries);
 
+    // Copies complete shared groups into a layer-major destination. Each key
+    // identifies member zero of one group; members are copied from the shared
+    // slab without repeating an index lookup for every layer.
+    [[nodiscard]] std::vector<std::size_t> copy_groups_to(const std::vector<BlockKey>& first_keys,
+                                                          std::span<std::byte> destination,
+                                                          std::size_t bytes_per_member,
+                                                          std::size_t group_entries);
+
     // Returns an independent copy, refreshing LRU only after a successful copy.
     // A miss returns nullopt. Allocation failure preserves all store state.
     [[nodiscard]] std::optional<ByteBuffer> get(const BlockKey& key);
@@ -77,6 +85,9 @@ class HostStore {
 
     // Records a lookup but does not refresh LRU order or allocate payloads.
     [[nodiscard]] bool contains(const BlockKey& key) const noexcept;
+    // Checks an intact shared group with one index lookup.
+    [[nodiscard]] bool contains_group(const BlockKey& first_key,
+                                      std::size_t group_entries) const noexcept;
     // Explicit deletion does not count as eviction.
     [[nodiscard]] bool erase(const BlockKey& key) noexcept;
     // Clears entries; cumulative counters remain until reset_stats().

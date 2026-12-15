@@ -30,17 +30,18 @@ def test_binary_bytes_ownership_and_miss():
     assert cache.store.stats()["bytes_read"] == 8
 
 
-def test_partial_layer_eviction_is_not_advertised():
+def test_all_layer_block_group_evicts_atomically():
     cache = BlockCache(config(capacity=12))
     first = cache.keys([1, 2])
     cache.put_block([1, 2], first, [b"aaaa", b"bbbb"])
     second = cache.keys([3, 4])
     cache.put_block([3, 4], second, [b"cccc", b"dddd"])
-    # One old layer remains, but it is insufficient to reconstruct a block.
-    assert cache.store.contains(first[1])
+    # All layer payloads share one block allocation and leave together.
+    assert not cache.store.contains(first[0])
+    assert not cache.store.contains(first[1])
     assert cache.inventory() == ((3, 4),)
-    assert cache.store.bytes_used == 12
-    assert cache.store.stats()["evictions"] == 1
+    assert cache.store.bytes_used == 8
+    assert cache.store.stats()["evictions"] == 2
     with pytest.raises(RuntimeError, match="no longer resident"):
         cache.read_block(first)
 
@@ -139,6 +140,56 @@ def test_put_many_owns_shared_slab_and_preserves_lru_accounting():
     assert store.get(keys[0]) is None
     assert store.get(keys[1]) is None
     assert store.stats()["evictions"] == 2
+
+
+def test_grouped_copy_uses_one_key_and_writes_layer_major():
+    keys = native.make_block_keys(config(), [1, 2, 3, 4])
+    store = native.HostStore(16)
+    store.put_many(keys, bytearray(b"aaaabbbbccccdddd"), [0, 4, 8, 12], 4, 2)
+    first_keys = [keys[0], keys[2]]
+    assert all(store.contains_group(key, 2) for key in first_keys)
+
+    destination = bytearray(16)
+    copied = store.copy_groups_to_buffer(first_keys, destination, 4, 2)
+    assert copied == [8, 8]
+    assert destination == bytearray(b"aaaaccccbbbbdddd")
+    assert store.stats()["bytes_read"] == 16
+
+
+def test_grouped_copy_reports_miss_and_rejects_wrong_group_size():
+    keys = native.make_block_keys(config(), [1, 2])
+    store = native.HostStore(8)
+    store.put_many(keys, bytearray(b"aaaabbbb"), [0, 4], 4, 2)
+    missing = native.make_block_group_keys(config(), [9, 10])[0]
+    assert not store.contains_group(missing, 2)
+    assert store.copy_groups_to_buffer([missing], bytearray(8), 4, 2) == [0]
+    with pytest.raises(ValueError, match="member zero"):
+        store.copy_groups_to_buffer([keys[1]], bytearray(8), 4, 2)
+    with pytest.raises(ValueError, match="smaller"):
+        store.copy_groups_to_buffer([keys[0]], bytearray(7), 4, 2)
+
+
+def test_grouped_copy_refreshes_lru_for_every_layer_member():
+    keys = native.make_block_keys(config(), [1, 2, 3, 4])
+    store = native.HostStore(12)
+    store.put_many(keys[:2], bytearray(b"aaaabbbb"), [0, 4], 4, 2)
+    store.put(keys[2], b"cccc")
+
+    assert store.copy_groups_to_buffer([keys[0]], bytearray(8), 4, 2) == [8]
+    store.put(keys[3], b"dddd")
+
+    assert store.contains(keys[0]) and store.contains(keys[1])
+    assert not store.contains(keys[2])
+
+
+def test_group_keys_identify_one_all_layer_payload_per_block():
+    keys = native.make_block_keys(config(), [1, 2, 3, 4, 5])
+    group_keys = native.make_block_group_keys(config(), [1, 2, 3, 4, 5])
+    assert len(group_keys) == 2
+    assert [(key.layer_index, key.token_start) for key in group_keys] == [(0, 0), (0, 2)]
+    assert [(key.layer_index, key.token_start) for key in (keys[0], keys[2])] == [
+        (0, 0), (0, 2),
+    ]
 
 
 def test_put_many_rejects_invalid_slab_views():
